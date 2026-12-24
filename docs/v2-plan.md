@@ -156,7 +156,7 @@ Both are prompt files for coding agents. The numbers they advertise are their ow
 
 ### Formats for the specs
 
-| | Finding | Recommendation |
+| | Finding | Decision |
 |---|---|---|
 | **ASD-STE100** (simplified technical English) | Short active sentences and one term per thing make criteria and contracts harder to misread. It is about clarity first; shorter text is a bonus. | **Use its principles** in the prompts for requirements, design, plan and reports: at most 20 words in an instruction, active voice, one word for one thing, exact numbers. Not the full standard, which comes with its own approved dictionary. |
 | **[TOON]** (compact replacement for JSON) | Measured on the trial's files: 12% smaller than what the agents wrote, the same as plain compact JSON. Designs and plans are about 85% sentences, and TOON only shrinks the structure around them. Its own docs advise against it for uneven data. | **Don't use it.** Compact JSON gives the same saving, and Python reads it without a new parser. |
@@ -171,7 +171,7 @@ About 72% of the trial's cost was reading, so this is the right place to look. B
 | **Claimed saving** | 21-57% of input in its four agent examples, but "little on prose", which is most of what our agents read | Up to 99% of a single large output |
 | **Problem for us** | Every request passes through a third program. It may shorten the evidence the judge relies on. | Commands run through its tools bypass our shell guards. The factory refuses those tools during a run today, so with context-mode's hooks installed, agents could be sent to a tool they may not use. Needs Node 24. |
 
-**Recommendation:** build neither in. Fix the cause first: our own engine and prompts put too much into the context. Headroom works outside the factory, so anyone can try it; we test it with the method below and document the result. context-mode stays blocked during runs unless its commands can be checked by our guard.
+**Decision:** neither is built in. Fix the cause first: our own engine and prompts put too much into the context. Headroom works outside the factory, so anyone can try it; we test it with the method below and document the result. context-mode stays blocked during runs unless its commands can be checked by our guard.
 
 [TOON]: https://github.com/toon-format/toon
 [Headroom]: https://github.com/headroomlabs-ai/headroom
@@ -233,6 +233,8 @@ GitHub Copilot CLI looks like the easiest third tool: its docs say hooks can blo
 - Option A, for Claude Code and Codex CLI. Cursor and Gemini CLI are left out of 2.0.
 - Ponytail and caveman are optional add-ons.
 - The strongest model included in the plan for design, planning, review, verification and grading.
+- ASD-STE100 principles for requirements, designs, plans and reports. Compact JSON instead of TOON.
+- Headroom and context-mode are not built in.
 
 **Still needed:**
 
