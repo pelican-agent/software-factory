@@ -16,8 +16,9 @@ KINDS = {"pre": "before_tool", "post": "after_question", "command": "user_comman
 # connector                   a call to an outside service
 # question                    a question to the user
 # display                     only shows progress in the tool's own window
+# launch                      starting a subagent
 # other                       anything else
-ACTIONS = ("shell", "read", "search", "edit", "connector", "question", "display", "other")
+ACTIONS = ("shell", "read", "search", "edit", "connector", "question", "display", "launch", "other")
 
 
 class Event(NamedTuple):  # not a dataclass: importing those adds 20 ms to every hook call
@@ -39,6 +40,7 @@ class Event(NamedTuple):  # not a dataclass: importing those adds 20 ms to every
     agent_id: Optional[str] = None
     transcript: Optional[str] = None  # the session's or, in agent_stop, the agent's own record of its messages
     held_before: bool = False  # agent_stop: it was already sent back once
+    only_planning: bool = False  # the user wants nothing changed for now
 
     @property
     def actor(self):

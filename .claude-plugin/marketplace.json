@@ -1,0 +1,14 @@
+{
+  "name": "software-factory",
+  "owner": {
+    "name": "Rahul Veer Singh"
+  },
+  "description": "The Software Factory plugin for Claude Code",
+  "plugins": [
+    {
+      "name": "factory",
+      "source": "./",
+      "description": "AI agents design, build, verify and grade each code change. You approve the design first, and an engine enforces the rules."
+    }
+  ]
+}

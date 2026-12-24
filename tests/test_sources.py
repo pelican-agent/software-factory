@@ -5,7 +5,7 @@ import re
 import sys
 import unittest
 
-from support import KIT, FactoryTest
+from support import KIT, FactoryTest, attached_only
 
 sys.path.insert(0, str(KIT / ".factory"))
 import guard  # noqa: E402
@@ -79,6 +79,7 @@ class ClaudeFiles(unittest.TestCase):
         self.assertIn("Request: $ARGUMENTS", text)
 
 
+@attached_only
 class Generating(FactoryTest):
     def test_attach_installs_generated_files(self):
         expected = dict([tool.agent_file(role, tool.MODELS[role.header["tier"]]) for role in read_roles(tool.WORDS)] +
@@ -121,7 +122,17 @@ class Generating(FactoryTest):
         self.assertFalse(self.allowed("Bash", agent="factory-worker", command="python3 .factory/factory.py generate"))
         self.assertFalse(self.allowed("Bash", command="echo x > .factory/roles/judge.md"))
         self.assertFalse(self.allowed("Bash", command="rm .factory/skill.md"))
-        self.assertFalse(self.allowed("Write", file_path=str(self.repo / ".factory/writing.md"), content="x"))
+
+    def test_agents_cannot_change_any_source_during_a_run(self):
+        self.start()
+        sources = [path.relative_to(self.repo).as_posix() for path in sorted((self.repo / ".factory").rglob("*.md")) if "runs" not in path.parts]
+        self.assertIn(".factory/writing.md", sources)
+        for source in sources:
+            if source == ".factory/README.md":  # documentation, it instructs nobody
+                continue
+            for command in (f"echo x > {source}", f"rm {source}"):
+                self.assertFalse(self.allowed("Bash", agent="factory-worker", command=command), command)
+            self.assertFalse(self.allowed("Write", agent="factory-worker", file_path=str(self.repo / source), content="x"), source)
 
 
 if __name__ == "__main__":

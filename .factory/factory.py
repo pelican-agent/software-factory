@@ -30,11 +30,12 @@ import guard
 from adapters import tool
 from adapters.event import KINDS
 from flows import FlowProblem, stop_group
-from paths import ROOT, checkouts, overlap, owns
+from paths import KIT, ROOT, checkouts, is_guest, overlap, owns
 from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
                    split_at, split_rules)
 from sources import TIERS, SourceProblem, read_roles, read_skill
 
+ENGINE, COMMAND, AGENT = tool.WORDS["engine"], tool.WORDS["command"], tool.WORDS["agent"]  # how messages name them
 FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
 ACTIVE = RUNS / "ACTIVE"
@@ -398,7 +399,7 @@ class Run:
     def check_evals_frozen(self):
         if self.s.get("evals_hash") and self.evals_hash() != self.s["evals_hash"]:
             raise Refused("the evals changed after they were frozen. If an eval is wrong, "
-                          "factory-orchestrator must run `amend-evals --reason ...`.")
+                          f"{AGENT}orchestrator must run `amend-evals --reason ...`.")
 
 
 def profile():
@@ -445,7 +446,7 @@ def children(d):
 
 
 def tool_words():
-    return {**tool.WORDS, "rules_file": rules_file()}
+    return {**tool.WORDS, "rules_file": f"`{rules_file()}`"}
 
 
 def tool_files():
@@ -469,6 +470,8 @@ def model_settings(changes=None):
             raise Refused(f"models can be set for a tier or an agent, not for {name!r}. Use one of: {', '.join(sorted(names))}")
         if model and not (isinstance(model, str) and tool.accepts_model(model)):
             raise Refused(f"{model!r} is not a model name {tool.NAME} knows")
+        if model and is_guest() and model not in tool.PLUGIN_MODELS:
+            raise Refused(f"the plugin can use {', '.join(tool.PLUGIN_MODELS)}, not {model!r}. Other models need a copy of the factory in the project")
     return {name: model for name, model in settings.items() if model}
 
 
@@ -482,6 +485,8 @@ def skill_settings(roles):
             for names in settings.values()):
         raise Refused(f'`skills` in .factory/profile.json must look like {{"{tool.KEY}": {{"worker": ["skill-name"]}}}}')
     unknown = sorted(set(settings) - agents)
+    if is_guest() and settings:
+        print("note: `skills` in .factory/profile.json needs a copy of the factory in the project, so the plugin leaves it out")
     if unknown:
         raise Refused(f"`skills` in .factory/profile.json names unknown agents: {', '.join(unknown)}. Use {', '.join(sorted(agents))}")
     return settings
@@ -604,6 +609,8 @@ def cmd_rules_file(a):
 
 def replace_generated(before):
     """Write the tool's files again after a setting changed, except those the user has edited."""
+    if is_guest():  # its agents come with the plugin, and a launch names the model
+        return
     for rel, text in tool_files().items():
         path = ROOT / rel
         if not path.exists() or path.read_text(encoding="utf-8") == before[rel]:
@@ -628,6 +635,10 @@ def adopt_edited_models():
 
 def cmd_generate(a):
     """Write the agents and the factory command as files the coding tool loads."""
+    if a.plugin:
+        return generate_plugin()
+    if is_guest():
+        raise Refused("the plugin brings its own agents, so there is nothing to generate")
     if active_id():
         raise Refused(f"run {active_id()} is active; its agents can't change during it")
     if not a.keep:
@@ -645,6 +656,39 @@ def cmd_generate(a):
     print(f"{len(files)} files for {tool.NAME}: {len(written)} written, {len(files) - len(written)} left as they were")
     if kept:
         print("different from .factory/roles and .factory/skill.md, and not overwritten: " + ", ".join(kept))
+
+
+def generate_plugin():
+    """The agents and the command of the plugin. They are the same in every project, so they are kept in this repo."""
+    words = tool.plugin_words()
+    files = [tool.agent_file(role, tool.MODELS[role.header["tier"]], plugin=True) for role in read_roles(words)]
+    files.append(tool.skill_file(read_skill(words), plugin=True))
+    for rel, text in files:
+        write_atomic(KIT / rel, text)
+    print(f"{len(files)} plugin files written")
+
+
+def keep_out_of_git():
+    """In a project without its own copy, nothing shows up in git until the team decides to share it."""
+    ignore = FDIR / ".gitignore"
+    if not PROFILE.exists() and not ignore.exists():
+        FDIR.mkdir(exist_ok=True)
+        ignore.write_text("# Nothing here is shared. To share the checks and personalised tests with your team, replace the\n"
+                          "# last line with: runs/, snapshot.git/ and local.json, each on its own line.\n*\n", encoding="utf-8")
+
+
+def prepare_project():
+    """First use in a project without its own copy: find the checks, or take over the settings of the main checkout."""
+    if PROFILE.exists():
+        return
+    keep_out_of_git()
+    known = next((folder / ".factory" for folder in checkouts()[1:] if (folder / ".factory/profile.json").exists()), None)
+    if not known:
+        return cmd_init(argparse.Namespace(force=False))
+    for path in (known / "profile.json", known / "local.json", *(known / "flows").glob("*.json")):
+        if path.exists():
+            write_atomic(FDIR / path.relative_to(known), path.read_text(encoding="utf-8"))
+    print(f"took the factory's settings over from {known.parent}")
 
 
 def cmd_init(a):
@@ -666,7 +710,7 @@ def cmd_init(a):
                    "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": [],
                    **({"rules_file": in_use} if in_use != tool.RULES_FILES[0] else {})})
     print(f"detected {', '.join(sorted(set(langs))) or 'no language'}; "
-          f"checks: {', '.join(c['run'] for c in checks) or 'NONE, `/factory setup` will help you add them'}")
+          f"checks: {', '.join(c['run'] for c in checks) or 'NONE, `{COMMAND} setup` will help you add them'}")
 
 
 def detect(base, langs, checks, seen):
@@ -790,7 +834,7 @@ def check_guarded(session):
     seen = GUARDED / request_file(session).name
     if not session or not seen.exists():
         raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
-                      "not trusted, the factory was attached after this session began, or `--session` is missing or wrong. "
+                      "not trusted, the factory was attached or installed after this session began, or `--session` is missing or wrong. "
                       "Tell the user to trust the folder and open a new session in it.")
     proof = load(seen, {})
     seen.unlink()
@@ -801,7 +845,7 @@ def choose_mode(asked, request):
     """The user's typed option sets the limit. An agent may go lower than that, never higher."""
     allowed = request.get("mode", "local")
     if asked and MODES.index(asked) > MODES.index(allowed):
-        raise Refused(f"only the user can choose `{asked}`, by typing `/factory --{asked} <request>`. "
+        raise Refused(f"only the user can choose `{asked}`, by typing `{COMMAND} --{asked} <request>`. "
                       f"This run may go as far as `{allowed}`.")
     return asked or allowed
 
@@ -838,7 +882,7 @@ def choose_flows(names, mode):
     names = sorted(known) if "all" in names else list(dict.fromkeys(names))
     unknown = [name for name in names if name not in known]
     if unknown or not names:
-        raise Refused(f"no flow called {', '.join(unknown) or 'anything'}. Available: {', '.join(known) or 'none; `/factory setup` adds them'}")
+        raise Refused(f"no flow called {', '.join(unknown) or 'anything'}. Available: {', '.join(known) or 'none; `{COMMAND} setup` adds them'}")
     for name in names:
         if mode == "read-only" and known[name]["writes"]:
             raise Refused(f"flow {name} changes data, so it can't be part of a read-only run. Ask the user whether to leave it out.")
@@ -854,7 +898,7 @@ def choose_logs(names):
     with_logs = [name for name in names if known[name].get("logs")]
     if not with_logs:
         raise Refused("a log check follows personalised tests, so it needs `--flows` with a flow that has `logs`. "
-                      + (f"None of {', '.join(names)} has it; `/factory setup` can add it." if names else ""))
+                      + (f"None of {', '.join(names)} has it; `{COMMAND} setup` can add it." if names else ""))
     return with_logs
 
 
@@ -906,16 +950,16 @@ def log_report(r):
 
 def flow_section():
     """The part of the rules file that remembers the flows. It names databases by label only, since the file is shared."""
-    lines = []
+    lines, run = [], (COMMAND if is_guest() else ENGINE) + " flow run"  # the plugin's own path differs per machine and version
     for name, flow in flows.load_flows(FLOWS).items():
         databases = sorted({step["db"] for step in flow["steps"] if "db" in step})
         facts = ([f"database: {', '.join(databases)}"] if databases else []) + ["writes data" if flow["writes"] else "reads only"]
-        lines += [f"- `{name}`: {flow['description']} ({'; '.join(facts)})", f"  Run: `python3 .factory/factory.py flow run {name}`"]
+        lines += [f"- `{name}`: {flow['description']} ({'; '.join(facts)})", f"  Run: `{run} {name}`"]
     if not lines:
         return ""
     return "\n".join([FLOWS_START, "### Personalised tests", "",
                       "Run these only when the user asks. Never run them on your own. Defined in `.factory/flows/`; "
-                      "`/factory setup` adds or changes them.", "", *lines, FLOWS_END])
+                      f"`{COMMAND} setup` adds or changes them.", "", *lines, FLOWS_END])
 
 
 def sync_flow_section():
@@ -953,7 +997,7 @@ def cmd_flow(a):
         for name, flow in known.items():
             print(f"{name}: {flow['description']}")
         if not known:
-            print("no flows yet; `/factory setup` adds them")
+            print(f"no flows yet; `{COMMAND} setup` adds them")
     else:
         if not a.names:
             raise Refused("name the flows to run, or `all`")
@@ -1251,7 +1295,7 @@ def cmd_request_review(a):
 
 def record_design_review(r, verdict):
     if not r.design_checked():
-        raise Refused("the design is not checked yet; factory-orchestrator runs `design-ok` first")
+        raise Refused(f"the design is not checked yet; {AGENT}orchestrator runs `design-ok` first")
     design = r.design_hash()
     require_current_report(r, "design-review", "Design", design)
     r.s["design"]["review"] = {"design": design, "verdict": verdict, "at": now()}
@@ -1555,16 +1599,27 @@ def memory_recorded(r):
     return (r.s["records"].get("memory") or {}).get("round") == r.s["round"]
 
 
+def memory_step(r):
+    """The learned rules need their section in the rules file, which a project without its own copy gets only now."""
+    text = read_rules()
+    if not split_rules(text) and RULES_START not in text and RULES_END not in text:
+        text = add_rules(text or f"# {r.rules_file}\n")
+        (ROOT / r.rules_file).write_text(text, encoding="utf-8")
+        (r.dir / "rules-before.md").write_text(text, encoding="utf-8")
+        tool.load_rules_from(ROOT, r.rules_file)
+    return f"launch {AGENT}memory"
+
+
 def memory_due(r):
     """The memory agent runs once per round, and only when there is something to learn from."""
     return bool(went_wrong(r)) and not memory_recorded(r)
 
 
 def check_memory(r):
-    cur = split_rules(read_rules())
-    if not cur:
+    text = read_rules()
+    cur, old = split_rules(text), split_rules((r.dir / "rules-before.md").read_text(encoding="utf-8"))
+    if not cur and (old or RULES_START in text or RULES_END in text):
         raise Refused(f"{r.rules_file} must hold {RULES_START} and {RULES_END} exactly once, in that order")
-    old = split_rules((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     if old and (old[0], old[2]) != (cur[0], cur[2]):
         raise Refused("only the text between the factory rules markers may change; restore the rest")
     rules = rule_lines(read_rules())
@@ -1583,7 +1638,7 @@ def cmd_rework(a):
     if not failed and not a.reason:
         raise Refused("nothing has failed on the current code; pass --reason if a worker is blocked")
     if r.s["round"] >= r.s["max_rounds"]:
-        raise Refused(f"all {r.s['max_rounds']} repair rounds are used. Run factory-memory, then `abort --reason ...`.")
+        raise Refused(f"all {r.s['max_rounds']} repair rounds are used. Run {AGENT}memory, then `abort --reason ...`.")
     r.s["round"] += 1
     r.s["plan_ok"], r.s["phase"] = False, "repair"
     for t in r.in_progress():
@@ -1625,7 +1680,7 @@ def report(r, headline, passed=False):
     L = [f"# {r.s['title']}", "", headline, "", f"- Run: `{r.id}`", f"- Repair rounds used: {r.s['round']}",
          f"- Mode: {r.mode}", f"- Code fingerprint: `{fingerprint()}`",
          "- " + (f"Started on branch: `{r.s['baseline']['branch']}`" + ("" if r.mode in ("commit", "push") else ", nothing committed or pushed")
-                  if has_git() else "This folder has no git. See the change with `python3 .factory/factory.py diff`"), "",
+                  if has_git() else f"This folder has no git. See the change with `{ENGINE} diff`"), "",
          "## Files changed", ""] + [f"- `{f}`" + (" (already changed before the run)" if f in r.s["dirty_at_start"] else "") for f in files]
     if r.s["design"]["approved"]:
         L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you" +
@@ -1737,7 +1792,7 @@ def cmd_finish(a):
     if r.mode == "read-only":
         r.check_unchanged()
         if not r.record("verifier"):
-            raise Refused("factory-verifier has not recorded its report yet")
+            raise Refused(f"{AGENT}verifier has not recorded its report yet")
         r.check_logs()
         close(r, "done", report(r, "**Read-only run finished. Nothing in the repo changed.**"))
         return
@@ -1752,7 +1807,7 @@ def cmd_finish(a):
         raise Refused("checks fail: " + ", ".join(broken_checks(r)))
     judge_gate(r, fingerprint())
     if memory_due(r):
-        raise Refused(f"factory-memory has not run for this round, and there was {', '.join(went_wrong(r))}")
+        raise Refused(f"{AGENT}memory has not run for this round, and there was {', '.join(went_wrong(r))}")
     if memory_recorded(r):
         check_memory(r)
     lines = report(r, "**Verified and judged. Ready for your review.**", passed=True)
@@ -1787,7 +1842,7 @@ def ask_user(question, options, purpose, typed):
 
 def log_step(r):
     if r.logs_due() == "check":
-        return "launch factory-log-checker, because the user asked for the logs"
+        return f"launch {AGENT}log-checker, because the user asked for the logs"
     return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then "
             + ask_user(logs_question(r), "`Go on without logs`, `Try again` and `Stop`", "go on without the logs", "skip-logs"))
 
@@ -1799,13 +1854,13 @@ def design_step(r):
         return None
     if not r.design_checked():
         what = "revise" if (r.dir / "design.json").exists() else "write"
-        return f"launch factory-orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`"
+        return f"launch {AGENT}orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`"
     if r.design_review_due():
-        return "launch factory-principal-engineer to review the design"
+        return f"launch {AGENT}principal-engineer to review the design"
     review = r.design_review()
     if review and review["verdict"] == "FAIL" and not state["sent_back"]:
-        return (f"launch factory-orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
-    return "run `python3 .factory/factory.py design`, show the user that page, then " + ask_user(
+        return (f"launch {AGENT}orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
+    return f"run `{ENGINE} design`, show the user that page, then " + ask_user(
         approval_question(r), "`Approve`, `Change it`, `Principal engineer review` and `Stop`", "approve the design", "approve")
 
 
@@ -1818,27 +1873,27 @@ def next_step(r):
     if not criteria(r):
         return head + f"collect the requirements and write {d}/requirements.md with criteria as `- AC1: ...`"
     if not s["baseline_checks"]:
-        return head + "run `python3 .factory/factory.py checks --baseline`"
+        return head + f"run `{ENGINE} checks --baseline`"
     flows_due = f"; it also runs the personalised tests the user asked for: {', '.join(s['flows']['names'])}" if s["flows"]["names"] else ""
     if r.mode == "read-only":
         if not r.record("verifier"):
-            return head + "launch factory-verifier for a read-only run" + flows_due
+            return head + f"launch {AGENT}verifier for a read-only run" + flows_due
         if r.logs_due():
             return head + log_step(r)
-        return head + "run `python3 .factory/factory.py finish` and give the user the findings"
+        return head + f"run `{ENGINE} finish` and give the user the findings"
     if design_step(r):
         return head + design_step(r)
     if not s["plan_ok"]:
         if s["round"]:
-            return head + (f"launch factory-orchestrator to add repair tasks to {d}/plan.json. Reason: "
+            return head + (f"launch {AGENT}orchestrator to add repair tasks to {d}/plan.json. Reason: "
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
-        return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
+        return head + f"launch {AGENT}orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
     if r.in_progress():
         tasks = "\n".join(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})" for t in r.in_progress())
-        return head + ("launch one factory-worker for each of these tasks that has none yet, all in one message. When one reports DONE, "
+        return head + (f"launch one {AGENT}worker for each of these tasks that has none yet, all in one message. When one reports DONE, "
                        f"run `task-done <id>`; if one is blocked, wait for the others, then `rework --reason ...`\n{tasks}")
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
-        return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
+        return head + f"run `{ENGINE} wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
     for who in ("verifier", "logs", "judge"):
         if who == "logs":
@@ -1850,16 +1905,16 @@ def next_step(r):
         else:
             rec = r.record(who)
         if not rec:
-            return head + f"launch factory-{who}" + (flows_due if who == "verifier" else "")
+            return head + f"launch {AGENT}{who}" + (flows_due if who == "verifier" else "")
         if rec["verdict"] == "FAIL":
             if not spent:
-                return head + "run `python3 .factory/factory.py rework`"
+                return head + f"run `{ENGINE} rework`"
             if memory_due(r):
-                return head + "repair rounds are used up. Launch factory-memory, then abort"
-            return head + "run `python3 .factory/factory.py abort --reason \"...\"` and tell the user what still fails"
+                return head + f"repair rounds are used up: {memory_step(r)}, then abort"
+            return head + f"run `{ENGINE} abort --reason \"...\"` and tell the user what still fails"
     if memory_due(r):
-        return head + f"launch factory-memory; there was {', '.join(went_wrong(r))}"
-    return head + "run `python3 .factory/factory.py finish` and give the user its summary"
+        return head + f"{memory_step(r)}; there was {', '.join(went_wrong(r))}"
+    return head + f"run `{ENGINE} finish` and give the user its summary"
 
 
 def cmd_next(a):
@@ -1892,7 +1947,7 @@ def on_damaged_run(event, problem):
     if event.kind != "before_tool" or not (event.is_factory_agent or (session and session == event.session)):
         return
     if not guard.closes_damaged_run(event):
-        raise Refused(f"{problem}\nTell the user. To close the run: `python3 .factory/factory.py abort --force --reason \"...\"`")
+        raise Refused(f"{problem}\nTell the user. To close the run: `{ENGINE} abort --force --reason \"...\"`")
 
 
 def on_user_answer(event, r):
@@ -1914,9 +1969,11 @@ def on_user_command(event, r):
         return approve_design(r, typed=True) if r else "There is no active factory run to approve."
     if words == ["skip-logs"]:
         return skip_logs(r) if r else "There is no active factory run."
-    if not words or words[0] in COMMANDS:
+    if not words or words[0] in COMMANDS or words[:2] == ["flow", "run"]:
         return None
     request = parse_request(event.typed)
+    if is_guest():
+        keep_out_of_git()
     save(request_file(event.session), {**request, "at": now()})
     note = f"The user chose mode `{request['mode']}`: {MODE_MEANS[request['mode']]}. `start` applies it."
     if request["flows"]:
@@ -1988,9 +2045,20 @@ def cmd_hook(a):
     except Refused as e:
         on_damaged_run(event, e)
         return
-    answer = answer_hook(event, r)
+    answer = answer_hook(event, r) or (allow_as_guest(event, r) if is_guest() and event.kind == "before_tool" else None)
     if answer:
         print(answer)
+
+
+def allow_as_guest(event, r):
+    """What the settings of an attached copy do for its project: approve routine calls and choose the models."""
+    mine = r if r and r.s["session"] == event.session else None
+    if mine:
+        wanted = r.s["models"].get(tool.launched_agent(event))
+        default = {role.name: tool.MODELS[role.header["tier"]] for role in read_roles(tool.WORDS)}.get(tool.launched_agent(event))
+        if wanted and wanted != default:
+            return tool.allow_call({**event.inputs, "model": wanted})
+    return tool.allow_call() if guard.needs_no_question(event, mine) else None
 
 
 def answer_hook(event, r):
@@ -2015,7 +2083,7 @@ def answer_hook(event, r):
         # Saves the main session a call to ask for it.
         return tool.add_note(event.kind, next_step(r) + "\nIf the user just wrote something else, act on that first.")
     if event.kind == "stop" and mine and not r.s["waiting"] and not event.busy:
-        return tool.hold(next_step(r) + "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input "
+        return tool.hold(next_step(r) + f"\nIf only the user can unblock this, run `{ENGINE} needs-input "
                          "\"question\"` and ask.")
     if event.kind == "agent_stop" and r and event.is_factory_agent:
         # Not in state.json, because several agents can stop at once.
@@ -2023,7 +2091,7 @@ def answer_hook(event, r):
     if event.kind == "agent_stop" and r and not event.held_before:
         command = unrecorded_result(event.agent, r)
         if command:
-            return tool.hold(f"[factory] Your result isn't recorded. Finish, then run `python3 .factory/factory.py {command}`. "
+            return tool.hold(f"[factory] Your result isn't recorded. Finish, then run `{ENGINE} {command}`. "
                              "If you can't, say exactly why.")
     return None
 
@@ -2043,7 +2111,8 @@ def main():
     reason = (["--reason"], {"required": True})
     add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
     add("generate", cmd_generate, f"write the agents and the command for {tool.NAME} from their sources",
-        (["--keep"], {"action": "store_true", "help": "leave files alone that exist and differ"}))
+        (["--keep"], {"action": "store_true", "help": "leave files alone that exist and differ"}),
+        (["--plugin"], {"action": "store_true", "help": "write the plugin's files in the factory's own repo"}))
     add("rules-file", cmd_rules_file, "prepare the file for learned rules, or move them to another one",
         (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
     add("models", cmd_models, "show the model of each agent, or change it",
@@ -2086,6 +2155,8 @@ def main():
     if a.cmd == "record" and a.verdict == "UNAVAILABLE" and a.who != "logs":
         p.error("only logs can be UNAVAILABLE")
     try:
+        if is_guest() and a.cmd in ("start", "models", "rules-file", "flow", "init"):
+            prepare_project()
         a.fn(a)
     except (Refused, FlowProblem, SourceProblem) as e:
         # In the pre hook, exit 2 blocks the call, so a broken run fails closed.

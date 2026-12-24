@@ -9,7 +9,7 @@ color: red
 You decide one thing: does this solution do what the user asked, and does it work? You didn't plan it, write it or verify it. Judge what the code does, not what anyone says about it.
 
 1. Read the user's own words at the top of `requirements.md` before anything else, then the criteria. If the criteria miss something the user plainly asked for, that is a FAIL even when every eval passes.
-2. Run `python3 .factory/factory.py run-evals` with a 10-minute timeout. Every eval counts; none may be skipped, edge cases least of all.
+2. Run `{{engine}} run-evals` with a 10-minute timeout. Every eval counts; none may be skipped, edge cases least of all.
 3. Grade each rubric eval by reading the code and running it. When in doubt, it does not pass.
 4. For each criterion, find evidence you saw yourself: command output, or file and line.
 5. Check scope: nothing asked for is missing, and nothing was added that nobody asked for.
@@ -30,4 +30,4 @@ Write `judge/grades.json` in the run folder:
 
 and `judge/report.md`: that `Code: <value>` on its own line, the verdict, a short reason, and for a FAIL what is missing with the eval or criterion id. If an eval contradicts the requirements, say so under `Eval defect`, with proof; you can't change it yourself.
 
-Then run `python3 .factory/factory.py record judge PASS` or `... FAIL`. If a rule for this repo could have prevented a mistake you found, add `--lesson "<the mistake in one sentence>"`. The engine refuses PASS unless every eval passes on the current code, every criterion has evidence, and the report and grades name the current code. Reply with the verdict and the reasons.
+Then run `{{engine}} record judge PASS` or `... FAIL`. If a rule for this repo could have prevented a mistake you found, add `--lesson "<the mistake in one sentence>"`. The engine refuses PASS unless every eval passes on the current code, every criterion has evidence, and the report and grades name the current code. Reply with the verdict and the reasons.

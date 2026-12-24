@@ -12,14 +12,29 @@ KEY = "claude"
 NAME = "Claude Code"
 FOLDER = ".claude"
 # What it loads from the project: settings with the hooks, agents and skills.
-OWN_FILES = re.compile(r"(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills)[^/]*(?:/.*)?)?)?$")
+OWN_FILES = re.compile(r"(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills|plugins)[^/]*(?:/.*)?)?)?$|(?:^|/)plugins/(?:cache|data)/")
 ASK_WITH = "AskUserQuestion"
 RULES_FILES = ("CLAUDE.md", "AGENTS.md")
 WORDS = {"command": "/factory", "arguments": "$ARGUMENTS", "session": "${CLAUDE_SESSION_ID}",
-         "rules_file": RULES_FILES[0], "load_connectors": ", loading them with ToolSearch if needed"}
+         "engine": "python3 .factory/factory.py", "reference": ".factory/README.md", "agent": "factory-",
+         "approve_checks": "Run `.factory/attach.sh .` so the new checks are pre-approved.",
+         "rules_file": f"`{RULES_FILES[0]}`", "load_connectors": ", loading them with ToolSearch if needed"}
+
+PLUGIN = "factory"  # the plugin's name, which Claude Code puts before its agents and command
+PLUGIN_FOLDER = "${CLAUDE_PLUGIN_ROOT}"  # Claude Code fills this in when it loads the plugin
+PLUGIN_MODELS = ("opus", "sonnet", "haiku", "fable")  # what a launch can ask for; a plugin's agent files are the same everywhere
+
+
+def plugin_words(kit=PLUGIN_FOLDER):
+    """The words for agents, command and messages that come from the plugin in the folder `kit`."""
+    return {**WORDS, "command": f"/{PLUGIN}:run", "engine": f'python3 "{kit}/plugin/factory.py"', "reference": f"{kit}/.factory/README.md",
+            "agent": f"{PLUGIN}:",
+            "approve_checks": "The checks need no approval of their own, because the engine runs them.",
+            "rules_file": f"the project's rules file (`rules_file` in `.factory/profile.json`, else `{RULES_FILES[0]}`)"}
+
 
 ACTIONS = {"Bash": "shell", "PowerShell": "shell", "Read": "read", "Grep": "search", "Glob": "search",
-           "Edit": "edit", "Write": "edit", "NotebookEdit": "edit", ASK_WITH: "question",
+           "Edit": "edit", "Write": "edit", "NotebookEdit": "edit", ASK_WITH: "question", "Agent": "launch", "Task": "launch",
            # The desktop app's own tools for its progress list and next-step box.
            "mcp__ccd_turn__update_plan": "display", "mcp__ccd_turn__wrap_up": "display"}
 # `opus` is always the latest Opus, the strongest model that every plan with Opus includes.
@@ -39,11 +54,12 @@ def read_event(name, text):
     response = data.get("tool_response")
     answers = response.get("answers") if isinstance(response, dict) else None
     background = data.get("background_tasks") or []
+    agent = data.get("agent_type")
     return Event(
         kind=KINDS[name],
         session=data.get("session_id"),
         working_folder=data.get("cwd"),
-        agent=data.get("agent_type"),
+        agent=own_name(agent) if agent else agent,
         from_agent=bool(data.get("agent_id")),
         action=action,
         tool_name=tool_name,
@@ -58,7 +74,17 @@ def read_event(name, text):
         models=models_used(data) if KINDS[name] == "agent_stop" else (),
         agent_id=data.get("agent_id"),
         transcript=data.get("agent_transcript_path") if KINDS[name] == "agent_stop" else data.get("transcript_path"),
-        held_before=bool(data.get("stop_hook_active")))
+        held_before=bool(data.get("stop_hook_active")),
+        only_planning=data.get("permission_mode") == "plan")
+
+
+def own_name(agent):
+    """The engine's name for an agent, which has the plugin's name in front when it comes from there."""
+    return "factory-" + agent[len(PLUGIN) + 1:] if agent.startswith(PLUGIN + ":") else agent
+
+
+def launched_agent(event):
+    return own_name(str(event.inputs.get("subagent_type") or "")) if event.action == "launch" else None
 
 
 def model_messages(path, since=None):
@@ -122,6 +148,12 @@ def refuse_call(reason):
                                               "permissionDecisionReason": reason}})
 
 
+def allow_call(inputs=None):
+    """Let a call through without asking the user, with other inputs if given. Claude Code's own deny rules still count."""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                              **({"updatedInput": inputs} if inputs else {})}})
+
+
 def add_note(kind, note):
     """Tell the main session something, next to the event it belongs to."""
     return json.dumps({"hookSpecificOutput": {"hookEventName": HOOK_NAMES[kind], "additionalContext": note}})
@@ -132,19 +164,22 @@ def hold(reason):
     return json.dumps({"decision": "block", "reason": reason})
 
 
-def with_header(source, lines):
+def with_header(source, lines, command="generate"):
     """A Markdown file with a YAML header. Claude Code silently skips a file whose header it can't read."""
-    note = f"# Generated from {source.origin}. Edit that file and run `python3 .factory/factory.py generate`."
+    note = f"# Generated from {source.origin}. Edit that file and run `python3 .factory/factory.py {command}`."
     return "\n".join(["---", note, *lines, "---", ""]) + source.body
 
 
-def agent_file(role, model, skills=()):
+def agent_file(role, model, skills=(), plugin=False):
     header = role.header
     lines = [f"name: {role.name}", f"description: {header['description']}", TOOLS[header["access"]], f"model: {model}"]
     lines += [f"effort: {header['effort']}"] if "effort" in header else []
     lines += [f"skills: [{', '.join(skills)}]"] if skills else []
-    lines += ["permissionMode: acceptEdits"]
+    lines += [] if plugin else ["permissionMode: acceptEdits"]  # ignored in a plugin; its hook approves edits instead
     lines += [f"color: {header['color']}"] if "color" in header else []
+    if plugin:
+        name = role.name[len("factory-"):]
+        return f"plugin/agents/{name}.md", with_header(role, [f"name: {name}", *lines[1:]], "generate --plugin")
     return f"{FOLDER}/agents/{role.name}.md", with_header(role, lines)
 
 
@@ -154,9 +189,12 @@ def model_edited_in(text):
     return model.group(1) if model and "# Generated from" not in text else None
 
 
-def skill_file(skill):
-    lines = [f"name: {skill.name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
+def skill_file(skill, plugin=False):
+    name = "run" if plugin else skill.name
+    lines = [f"name: {name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
              "disable-model-invocation: true"]
+    if plugin:
+        return f"plugin/skills/{name}/SKILL.md", with_header(skill, lines, "generate --plugin")
     return f"{FOLDER}/skills/{skill.name}/SKILL.md", with_header(skill, lines)
 
 

@@ -1,13 +1,13 @@
 ---
-description: Software factory only. Finds the root cause of mistakes made in a run and writes rules to {{rules_file}} so they don't happen again. Launched by the {{command}} skill at the end of a run.
+description: Software factory only. Finds the root cause of mistakes made in a run and writes rules so they don't happen again. Launched by the {{command}} skill at the end of a run.
 tier: light
 access: edit
 color: green
 ---
 
-You make the next run better than this one. Everything you keep goes in one place: the learned rules in the `{{rules_file}}` at the repo root, which every agent reads.
+You make the next run better than this one. Everything you keep goes in one place: the learned rules in {{rules_file}} at the repo root, which every agent reads.
 
-Read the run folder: `events.jsonl` (rounds, failed checks and evals, blocked workers, corrected evals, stray files, lessons other agents reported), every report in `verifier/` and `judge/`, `requirements.md`, `plan.json`, and `python3 .factory/factory.py diff`.
+Read the run folder: `events.jsonl` (rounds, failed checks and evals, blocked workers, corrected evals, stray files, lessons other agents reported), every report in `verifier/` and `judge/`, `requirements.md`, `plan.json`, and `{{engine}} diff`.
 
 For each mistake (a missed edge case, a wrong assumption, style drift, a bad plan split, a wrong eval), ask why until you reach something a rule could have prevented. The symptom is "empty list crashed"; the cause is "list tools must return a structured empty payload".
 
@@ -28,4 +28,4 @@ Write rules and reports so that nobody can misread them:
 
 {{writing}}
 
-Write `memory/report.md` in the run folder: each mistake, its root cause, and the rule you added or why you added none. Then run `python3 .factory/factory.py record memory`. Reply with the rules added.
+Write `memory/report.md` in the run folder: each mistake, its root cause, and the rule you added or why you added none. Then run `{{engine}} record memory`. Reply with the rules added.

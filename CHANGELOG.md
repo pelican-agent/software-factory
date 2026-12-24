@@ -4,6 +4,10 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+
+- The factory is a Claude Code plugin: install it once and type `/factory:run` in any repo. `attach.sh` still works, and a repo's own copy goes before the plugin.
+
 ### Changed
 
 - Software Factory now requires Python 3.14 or later. If `python3` points to an older version, the installer stops before it changes your project.
@@ -16,6 +20,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 - An empty `--flows=` no longer takes the first word of the request as a flow name. The command also rejects empty names between commas.
 - Flow validation reports malformed IPv6 hosts and invalid port numbers in `base_url`.
 - Flows close HTTP error responses even when the connection drops while reading the body.
+- Agents can no longer change `.factory/writing.md` with a shell command during a run.
 
 ## [1.1.0] - 2026-12-24
 

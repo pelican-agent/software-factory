@@ -7,7 +7,7 @@ import sys
 import unittest
 import unittest.mock
 
-from support import KIT, FactoryTest
+from support import KIT, FactoryTest, attached_only
 
 sys.path.insert(0, str(KIT / ".factory"))
 import guard  # noqa: E402
@@ -94,6 +94,7 @@ class Guard(unittest.TestCase):
             self.assertIn(path, guard.problem_with(event, None) or "")
 
 
+@attached_only
 class Installed(FactoryTest):
     def test_every_part_of_the_engine_is_installed(self):
         for source in (KIT / ".factory").rglob("*.py"):

@@ -4,7 +4,7 @@
 import json
 import unittest
 
-from support import KIT, FactoryTest
+from support import KIT, FactoryTest, attached_only
 
 RULE = "- Validate input, because empty names crash. (2026-12-24)"
 
@@ -20,6 +20,7 @@ class RulesTest(FactoryTest):
         return json.loads(self.read(".factory/profile.json")).get("rules_file")
 
 
+@attached_only
 class Attaching(RulesTest):
     def attach(self, **files):
         self.repo = self.temp / "fresh"
@@ -41,7 +42,7 @@ class Attaching(RulesTest):
         self.assertEqual(self.setting(), "AGENTS.md")
         self.assertEqual(self.read("CLAUDE.md"), "@AGENTS.md\n")
         self.assertTrue(self.read("AGENTS.md").startswith("# Our rules\n\nUse tabs.\n\n## Engineering rules"))
-        self.assertIn("the learned rules in the `AGENTS.md`", self.read(".claude/agents/factory-memory.md"))
+        self.assertIn("the learned rules in `AGENTS.md`", self.read(".claude/agents/factory-memory.md"))
         before = self.read("AGENTS.md"), self.read("CLAUDE.md")
         self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
         self.assertEqual((self.read("AGENTS.md"), self.read("CLAUDE.md")), before)
@@ -62,6 +63,7 @@ class Attaching(RulesTest):
         self.assertNotIn("@AGENTS.md", self.read("AGENTS.md"))
 
 
+@attached_only
 class Moving(RulesTest):
     def move(self, name="AGENTS.md"):
         return self.factory("rules-file", name)
