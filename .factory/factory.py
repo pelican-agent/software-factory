@@ -28,7 +28,7 @@ from flows import FlowProblem, stop_group
 from paths import ROOT, checkouts, overlap, owns
 from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
                    split_at, split_rules)
-from sources import SourceProblem, read_roles, read_skill
+from sources import TIERS, SourceProblem, read_roles, read_skill
 
 FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
@@ -431,10 +431,83 @@ def children(d):
     return sorted(x for x in d.iterdir() if x.is_dir() and not x.name.startswith(".") and x.name not in SKIP_DIRS)
 
 
+def tool_words():
+    return {**tool.WORDS, "rules_file": rules_file()}
+
+
 def tool_files():
     """The agents and the factory command as the coding tool wants them: path to text."""
-    words = {**tool.WORDS, "rules_file": rules_file()}
-    return dict([tool.agent_file(role) for role in read_roles(words)] + [tool.skill_file(read_skill(words))])
+    roles, models = read_roles(tool_words()), agent_models()
+    return dict([tool.agent_file(role, models[role.name]) for role in roles] + [tool.skill_file(read_skill(tool_words()))])
+
+
+def short_name(agent):
+    return agent[len("factory-"):] if agent.startswith("factory-") else agent
+
+
+def model_settings(changes=None):
+    """The user's own choices for this coding tool: a tier or an agent to a model name."""
+    everything = (load(PROFILE) or {}).get("models", {})
+    settings = {**(everything.get(tool.KEY, {}) if isinstance(everything, dict) else {}), **(changes or {})}
+    names = {*TIERS, *(short_name(role.name) for role in read_roles(tool_words()))}
+    for name, model in settings.items():
+        if name not in names:
+            raise Refused(f"models can be set for a tier or an agent, not for {name!r}. Use one of: {', '.join(sorted(names))}")
+        if model and not (isinstance(model, str) and tool.accepts_model(model)):
+            raise Refused(f"{model!r} is not a model name {tool.NAME} knows")
+    return {name: model for name, model in settings.items() if model}
+
+
+def agent_models():
+    """The model each agent is meant to run on: its own setting, else its tier's, else the default."""
+    settings = model_settings()
+    return {role.name: settings.get(short_name(role.name)) or settings.get(role.header["tier"]) or tool.MODELS[role.header["tier"]]
+            for role in read_roles(tool_words())}
+
+
+def cmd_models(a):
+    """Show the model of each agent, after changing some if asked."""
+    changes = {}
+    for change in a.changes:
+        name, equals, model = change.partition("=")
+        if not equals:
+            raise Refused(f"write changes as name=model, such as strongest=... or worker=...; {change!r} is not one")
+        changes[short_name(name)] = model
+    if changes:
+        if active_id():
+            raise Refused(f"run {active_id()} is active; its models can't change during it")
+        before, settings, current = tool_files(), model_settings(changes), load(PROFILE) or {}
+        others = {key: value for key, value in (current.get("models") or {}).items() if key != tool.KEY}
+        current["models"] = {**others, **({tool.KEY: settings} if settings else {})}
+        save(PROFILE, {key: value for key, value in current.items() if key != "models" or value})
+        replace_generated(before)
+        for note in dict.fromkeys(filter(None, map(tool.model_note, changes.values()))):
+            print("note: " + note)
+    models, settings = agent_models(), model_settings()
+    for role in read_roles(tool_words()):
+        name, tier = short_name(role.name), role.header["tier"]
+        source = "set for this agent" if name in settings else f"set for tier {tier}" if tier in settings else f"default for tier {tier}"
+        print(f"{name:20} {models[role.name]:24} {source}")
+
+
+def model_report(r):
+    """Which model each agent really ran on, so that a silent downgrade doesn't stay silent."""
+    used = {}
+    for line in (r.dir / "events.jsonl").read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event["event"] == "agent_done":
+            used.setdefault(event["agent"], {}).update(dict.fromkeys(event["models"]))
+    lines = []
+    for agent, models in used.items():
+        wanted, name = r.s.get("models", {}).get(agent), short_name(agent)
+        others = [model for model in models if wanted and not tool.same_model(wanted, model)]
+        if not models:
+            lines.append(f"- {name}: not known, {tool.NAME} didn't say")
+        elif others:
+            lines.append(f"- **{name}: {', '.join(models)}, although `{wanted}` was chosen**")
+        else:
+            lines.append(f"- {name}: {', '.join(models)}")
+    return ["", "## Models used", "", *lines] if lines else []
 
 
 def cmd_rules_file(a):
@@ -472,7 +545,7 @@ def replace_generated(before):
         if not path.exists() or path.read_text(encoding="utf-8") == before[rel]:
             write_atomic(path, text)
         elif path.read_text(encoding="utf-8") != text:
-            print(f"{rel} was edited by hand and still names the old rules file; change it there")
+            print(f"{rel} was edited by hand, so it was left alone. Make this change there yourself.")
 
 
 def cmd_generate(a):
@@ -882,7 +955,7 @@ def cmd_start(a):
         (d / sub).mkdir(parents=True, exist_ok=True)
     (d / "rules-before.md").write_text(read_rules(), encoding="utf-8")
     save(d / "state.json", {
-        "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(),
+        "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(), "models": agent_models(),
         "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
@@ -1422,6 +1495,7 @@ def report(r, headline):
     if was:
         L += ["", "Already failing before the run: " + ", ".join(was)]
     L += flow_report(r)
+    L += model_report(r)
     if r.mode == "read-only":
         return L + ["", "## Findings", "", f"In {r.rel}/verifier/report.md"]
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
@@ -1793,6 +1867,8 @@ def answer_hook(event, r):
     if event.kind == "stop" and mine and not r.s["waiting"] and not event.busy:
         return tool.hold(next_step(r) + "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input "
                          "\"question\"` and ask.")
+    if event.kind == "agent_stop" and r and event.is_factory_agent:
+        r.log("agent_done", agent=event.agent, models=event.models)  # not in state.json: several agents can stop at once
     if event.kind == "agent_stop" and r and not event.held_before:
         command = unrecorded_result(event.agent, r)
         if command:
@@ -1819,6 +1895,8 @@ def main():
         (["--keep"], {"action": "store_true", "help": "leave files alone that exist and differ"}))
     add("rules-file", cmd_rules_file, "prepare the file for learned rules, or move them to another one",
         (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
+    add("models", cmd_models, "show the model of each agent, or change it",
+        (["changes"], {"nargs": "*", "metavar": "NAME=MODEL", "help": "a tier or an agent; an empty model goes back to the default"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),

@@ -9,6 +9,8 @@ format, and writes the agents and the factory command as files that tool loads. 
     RULES_FILES                          files it can keep learned rules in, the usual one first
     rules_file_in_use, load_rules_from   which of them a project uses, and making the tool read it
     WORDS                                what stands for each {{word}} in roles/ and skill.md
+    KEY, MODELS                          its name in profile.json, and the model for each tier
+    accepts_model, same_model, model_note  checks and advice about a model's name
     read_event                           hook input to Event
     refuse_call, add_note, hold          answers to a hook
     agent_file, skill_file               a Source to the path and text of the tool's own file

@@ -2,10 +2,12 @@
 # Copyright 2026 Rahul Veer Singh
 """Claude Code: what its hooks send and expect back, and the files it loads."""
 import json
+import os
 import re
 
 from .event import KINDS, Event
 
+KEY = "claude"
 NAME = "Claude Code"
 FOLDER = ".claude"
 # What it loads from the project: settings with the hooks, agents and skills.
@@ -19,7 +21,9 @@ ACTIONS = {"Bash": "shell", "PowerShell": "shell", "Read": "read", "Grep": "sear
            "Edit": "edit", "Write": "edit", "NotebookEdit": "edit", ASK_WITH: "question",
            # The desktop app's own tools for its progress list and next-step box.
            "mcp__ccd_turn__update_plan": "display", "mcp__ccd_turn__wrap_up": "display"}
+# `opus` is always the latest Opus, the strongest model that every plan with Opus includes.
 MODELS = {"strongest": "opus", "session": "inherit", "light": "sonnet"}
+MODEL_NAME = re.compile(r"(?:opus|sonnet|haiku|fable)(?:\[1m\])?|inherit|[\w.:/-]*(?:claude|anthropic)[\w.:/-]*(?:\[1m\])?|arn:[\w.:/-]+")
 TOOLS = {"report": "tools: Read, Grep, Glob, Bash, Write", "edit": "tools: Read, Grep, Glob, Edit, Write, Bash",
          "connectors": "disallowedTools: Edit, NotebookEdit, Agent"}  # without `tools` an agent also gets the connectors
 HOOK_NAMES = {"before_tool": "PreToolUse", "after_question": "PostToolUse", "user_command": "UserPromptExpansion"}
@@ -49,7 +53,45 @@ def read_event(name, text):
         answers=answers if isinstance(answers, dict) else {},
         typed=(data.get("command_args") or "").strip(),
         busy=any(task.get("status") in ("running", "pending", "in_progress") for task in background),
+        models=models_used(data) if KINDS[name] == "agent_stop" else (),
         held_before=bool(data.get("stop_hook_active")))
+
+
+def models_used(data):
+    """Every model in the agent's own transcript, plus the one newer versions name in the hook input.
+
+    The transcript's format isn't promised to stay, so anything unexpected in it counts as not known.
+    """
+    models = [data.get("model")]
+    try:
+        with open(os.path.expanduser(data.get("agent_transcript_path") or ""), encoding="utf-8", errors="replace") as transcript:
+            models += [model_in(line) for line in transcript if '"model"' in line and '"assistant"' in line]
+    except OSError:
+        pass
+    # Claude Code marks messages it wrote itself, such as an error, with a name like <synthetic>.
+    return tuple(dict.fromkeys(model.partition("[")[0] for model in models if isinstance(model, str) and not model.startswith("<")))
+
+
+def model_in(transcript_line):
+    try:
+        return json.loads(transcript_line)["message"]["model"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def accepts_model(name):
+    return bool(MODEL_NAME.fullmatch(name))
+
+
+def same_model(wanted, used):
+    """Whether an agent ran on what was asked for. `inherit` asks for nothing in particular."""
+    return wanted == "inherit" or wanted.partition("[")[0] in used
+
+
+def model_note(name):
+    if name.startswith("fable") or "-fable-" in name:
+        return "On some plans, Fable models are billed as extra usage. `/model` in Claude Code shows whether yours is."
+    return None
 
 
 def refuse_call(reason):
@@ -73,9 +115,9 @@ def with_header(source, lines):
     return "\n".join(["---", note, *lines, "---", ""]) + source.body
 
 
-def agent_file(role):
+def agent_file(role, model):
     header = role.header
-    lines = [f"name: {role.name}", f"description: {header['description']}", TOOLS[header["access"]], f"model: {MODELS[header['tier']]}"]
+    lines = [f"name: {role.name}", f"description: {header['description']}", TOOLS[header["access"]], f"model: {model}"]
     lines += [f"effort: {header['effort']}"] if "effort" in header else []
     lines += ["permissionMode: acceptEdits"]
     lines += [f"color: {header['color']}"] if "color" in header else []
