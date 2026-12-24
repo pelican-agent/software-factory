@@ -6,7 +6,7 @@
 The agents do the thinking. This file does the parts that must not depend on an
 agent's word: who may write where, whether checks and evals really passed, and
 whether the code still matches what was verified. Standard library only,
-Python 3.9+. Which coding tool runs the agents is the business of `adapters`, and who
+Python 3.11+. Which coding tool runs the agents is the business of `adapters`, and who
 may do what is in `guard.py`. Run `python3 .factory/factory.py --help` for the commands.
 """
 import argparse
@@ -20,6 +20,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import check_python
+
+if __name__ == "__main__":
+    check_python.use_recent_python(Path(__file__).resolve().parent / "runs/ACTIVE")
 
 import flows
 import guard
@@ -794,16 +799,18 @@ def parse_request(text):
     def take_options():
         nonlocal logs
         while words and words[0].startswith("--"):
-            option, _, value = words.pop(0)[2:].partition("=")
+            option, equals, value = words.pop(0)[2:].partition("=")
             if option in MODES:
                 modes.add(option)
             elif option == "logs":
                 logs = True
             elif option == "flows":
-                value = value or (words.pop(0) if words and not words[0].startswith("--") else "")
-                if not value:
+                if not equals and words and not words[0].startswith("--"):
+                    value = words.pop(0)
+                names = value.split(",")
+                if not all(names):
                     raise Refused("--flows needs names, such as `--flows create-order,refund`, or `--flows all`.")
-                flow_names.extend(name for name in value.split(",") if name)
+                flow_names.extend(names)
             else:
                 raise Refused(f"unknown option --{option}. Options go before the request: --read-only, --commit, --push, "
                               "--flows <names>, --logs.")
@@ -1199,6 +1206,10 @@ def design_problems(design):
     for key in ("files", "risks", "review_triggers"):
         if not isinstance(design.get(key), list) or not all(isinstance(item, str) for item in design[key]):
             problems.append(f"design.json needs `{key}` as a list of strings")
+        elif key == "review_triggers":
+            unknown = [trigger for trigger in design[key] if trigger not in REVIEW_TRIGGERS]
+            if unknown:
+                problems.append(f"unknown review_triggers {unknown}; use {', '.join(REVIEW_TRIGGERS)}")
     options = design.get("options")
     if not isinstance(options, list) or not options or not all(isinstance(option, dict) for option in options):
         return problems + ["design.json needs `options`, a list of the realistic designs"]
@@ -1211,9 +1222,6 @@ def design_problems(design):
         problems.append("`recommended` must be the name of one of the options")
     if len(options) == 1 and not design.get("single_option_reason"):
         problems.append("with one option, say in `single_option_reason` why no other is realistic")
-    unknown = [trigger for trigger in design.get("review_triggers") or [] if trigger not in REVIEW_TRIGGERS]
-    if unknown:
-        problems.append(f"unknown review_triggers {unknown}; use {', '.join(REVIEW_TRIGGERS)}")
     return problems
 
 
@@ -1318,6 +1326,25 @@ def approve_design(r, typed=False):
     return f"The user approved design {r.design_hash()}. It is recorded.\n{next_step(r)}"
 
 
+def eval_problems(e):
+    """Check the fields the command runner and rubric grader will use."""
+    kind = e.get("type", "command")
+    label = f"eval {e.get('id')}"
+    if kind not in ("command", "rubric"):
+        yield f"{label}: type must be command or rubric"
+        return
+    field = "run" if kind == "command" else "question"
+    text = e.get(field)
+    if not isinstance(text, str) or not text.strip() or "\0" in text:
+        yield f"{label}: {field} must be a nonblank string without null bytes"
+    if kind == "command":
+        timeout = e.get("timeout", 1)
+        if isinstance(timeout, bool) or not 0 < timeout <= sys.float_info.max:
+            yield f"{label}: timeout must be a positive, finite number of seconds"
+        if type(e.get("expect_exit", 0)) is not int:
+            yield f"{label}: expect_exit must be an integer"
+
+
 def cmd_plan_ok(a):
     r, errs = Run(), []
     r.check_builds()
@@ -1359,10 +1386,7 @@ def cmd_plan_ok(a):
             errs.append(f"eval id {e.get('id')!r}: use letters, digits, - and _")
         if e.get("category") not in CATEGORIES:
             errs.append(f"eval {e.get('id')}: category must be one of {', '.join(CATEGORIES)}")
-        if e.get("type", "command") not in ("command", "rubric"):
-            errs.append(f"eval {e.get('id')}: type must be command or rubric")
-        elif not e.get("run" if e.get("type", "command") == "command" else "question"):
-            errs.append(f"eval {e.get('id')}: a command eval needs `run`, a rubric eval needs `question`")
+        errs.extend(eval_problems(e))
     for c in CATEGORIES:
         if not any(e.get("category") == c and e.get("type", "command") == "command" for e in evals):
             errs.append(f"no command eval in category {c}")

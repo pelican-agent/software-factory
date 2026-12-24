@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
 """Personalised tests run only when asked, against the current code, and never change a database themselves."""
+import http.client
+import io
 import json
 import os
 import socket
@@ -10,6 +12,8 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from postgres import PASSWORD, Postgres, server_programs
 from support import KIT, SESSION, FactoryTest, attached_only
@@ -114,7 +118,9 @@ class Asking(FlowTest):
             self.type_command(typed)
             request = json.loads((self.repo / f".factory/runs/requests/{SESSION}.json").read_text())
             self.assertEqual(request["flows"], names)
-        self.assertIn("--flows needs names", self.type_command("--flows --push fix it"))
+        for typed in ("--flows --push fix it", "--flows= fix it", "--flows a,,b fix it", "PROJ-1 --flows=,"):
+            with self.subTest(typed=typed):
+                self.assertIn("--flows needs names", self.type_command(typed))
 
     def test_bad_requests_are_refused_at_the_start(self):
         self.flow()
@@ -312,6 +318,17 @@ class BrokenConnections(unittest.TestCase):
         threading.Thread(target=serve, daemon=True).start()
         return flows.call("GET", f"http://127.0.0.1:{listener.getsockname()[1]}/", {}, None)
 
+    def test_error_responses_are_closed_even_when_the_read_fails(self):
+        url = "http://localhost/"
+        for failure in (None, http.client.IncompleteRead(b"part")):
+            with self.subTest(failure=failure):
+                response = HTTPError(url, 401, "No", {}, io.BytesIO(b"denied"))
+                with (patch("flows.urllib.request.build_opener") as opener,
+                      patch.object(response, "read", side_effect=failure, return_value=b"denied")):
+                    opener.return_value.open.side_effect = response
+                    self.assertEqual(flows.call("GET", url, {}, None)[0], 401)
+                    self.assertTrue(response.closed)
+
     def test_refusal_keeps_its_status(self):
         self.assertEqual(self.call(b"HTTP/1.1 401 No\r\nContent-Length: 99\r\n\r\npart")[0], 401)
 
@@ -335,6 +352,9 @@ class Validation(unittest.TestCase):
         def db(sql):
             return {"steps": [{"db": "d", "sql": sql, "expect": []}]}
         for changes, because in (
+                ({"base_url": "https://[bad"}, "base_url"),
+                ({"base_url": "http://localhost:bad"}, "base_url"),
+                ({"base_url": "http://localhost:65536"}, "base_url"),
                 ({"base_url": "https://api.example.test"}, "Production is not allowed"),
                 ({"base_url": "https://api.example.test", "environment": "prod"}, "Production is not allowed"),
                 ({"base_url": "http://user:pw@localhost"}, "must not hold credentials"),

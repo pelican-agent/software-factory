@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
-![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
 Turn a request or a Jira ticket into reviewed, tested code. A team of AI agents designs, builds, verifies and grades the change. You approve the design before any code is written, and a small engine enforces the rules, so a pass doesn't rest on an agent's word.
 
@@ -51,7 +51,7 @@ A real run on a small sample project, from `/factory --commit add a --json optio
 
 - macOS or Linux
 - [Claude Code](https://code.claude.com/docs), desktop or terminal
-- Python 3.9 or later, and git
+- Python 3.11 or later, and git. If `python3` is older, as on many Macs, the factory uses a newer one when it finds it.
 - Optional: the Atlassian connector for Jira tickets, `psql` for database tests, a Grafana connector for log checks
 
 Each run starts at least five agents, mostly on Opus, so it uses far more than a normal session. The report shows what each one used.

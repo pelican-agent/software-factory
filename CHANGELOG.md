@@ -10,10 +10,16 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Changed
 
+- The factory needs Python 3.11 or later, because 3.9 and 3.10 no longer get security fixes. If `python3` is older, it looks for a newer one by itself. If there is none, the installer stops before it changes your project.
 - Requirements, designs, plans and reports follow writing rules based on ASD-STE100, simplified technical English: short active sentences, one word for one thing, exact numbers. They are in `.factory/writing.md`.
 
 ### Fixed
 
+- `plan-ok` now reports invalid eval fields before running any commands. Previously, a malformed `run` value could crash the engine after earlier evals had already run.
+- `design-ok` reports malformed `review_triggers` without a traceback.
+- An empty `--flows=` no longer takes the first word of the request as a flow name. The command also rejects empty names between commas.
+- Flow validation reports malformed IPv6 hosts and invalid port numbers in `base_url`.
+- Flows close HTTP error responses even when the connection drops while reading the body.
 - Agents can no longer change `.factory/writing.md` with a shell command during a run.
 
 ## [1.1.0] - 2026-12-24

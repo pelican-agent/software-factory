@@ -6,7 +6,7 @@ Please don't report security problems in an issue. See [SECURITY.md](SECURITY.md
 
 ## Set up
 
-You need Python 3.9 or later and git. There is nothing to install, and no API key is needed to run the tests.
+You need Python 3.11 or later and git. There is nothing to install, and no API key is needed to run the tests.
 
 ```bash
 git clone https://github.com/<you>/software-factory.git
@@ -60,7 +60,7 @@ python3 tests/test_modes.py Shipping
 - **A guard needs two tests:** one for what it blocks and one for what it must still allow.
 - **A bug fix needs a test** that fails without it.
 - **A prompt change needs a reason.** Say in the pull request which run made you change it.
-- **Standard library only,** and it must work on Python 3.9.
+- **Standard library only,** and it must work on Python 3.11. `check_python.py` also has to run on older ones.
 - **Keep it simple.** Clear names, small functions. Docstrings say what the code doesn't.
 - **Update the docs** and add a line under "Unreleased" at the top of [CHANGELOG.md](CHANGELOG.md), adding that heading if it is missing, when users will notice the change.
 

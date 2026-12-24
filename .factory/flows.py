@@ -76,7 +76,11 @@ def flow_problems(flow, file_name):
 
 
 def service_problems(flow):
-    base = urllib.parse.urlsplit(str(flow.get("base_url", "")))
+    try:
+        base = urllib.parse.urlsplit(str(flow.get("base_url", "")))
+        _ = base.port  # urlsplit checks the port only when it is read
+    except ValueError:
+        return ["`base_url` needs a valid host and port"]
     if base.scheme not in ("http", "https") or not base.hostname:
         return ["needs `base_url`, such as http://localhost:3000"]
     if base.username or base.password:
@@ -237,10 +241,11 @@ def call(method, url, headers, body):
         with urllib.request.build_opener(*handlers).open(request, timeout=SECONDS_PER_CALL) as response:
             return response.status, response.read().decode(errors="replace")
     except urllib.error.HTTPError as e:
-        try:
-            return e.code, e.read().decode(errors="replace")
-        except (OSError, http.client.HTTPException):  # a service may refuse a request without reading all of it
-            return e.code, "(the connection closed before the whole response arrived)"
+        with e:
+            try:
+                return e.code, e.read().decode(errors="replace")
+            except (OSError, http.client.HTTPException):  # a service may refuse a request without reading all of it
+                return e.code, "(the connection closed before the whole response arrived)"
     except (OSError, ValueError, http.client.HTTPException) as e:
         raise FlowProblem(f"{method} {url}: {getattr(e, 'reason', e)}")
 

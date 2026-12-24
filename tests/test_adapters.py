@@ -21,7 +21,7 @@ TOOL_WORDS = re.compile(r"Claude Code|CLAUDE|\.claude\b|AskUserQuestion|mcp__|Po
 
 class Boundary(unittest.TestCase):
     def test_no_tool_names_outside_the_adapters(self):
-        for name in ("factory.py", "guard.py", "paths.py", "flows.py", "sources.py", "rules.py"):
+        for name in ("factory.py", "check_python.py", "guard.py", "paths.py", "flows.py", "sources.py", "rules.py"):
             lines = (KIT / ".factory" / name).read_text().splitlines()
             found = [f"{name}:{number}: {line.strip()}" for number, line in enumerate(lines, 1) if TOOL_WORDS.search(line)]
             self.assertEqual(found, [])
