@@ -8,6 +8,10 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 - Requirements, designs, plans and reports follow writing rules based on ASD-STE100, simplified technical English: short active sentences, one word for one thing, exact numbers. They are in `.factory/writing.md`.
 
+### Fixed
+
+- Agents can no longer change `.factory/writing.md` with a shell command during a run.
+
 ## [1.1.0] - 2026-12-24
 
 To update a project, run `attach.sh` on it again. Finish or abort any active run first.

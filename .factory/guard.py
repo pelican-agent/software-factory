@@ -94,7 +94,7 @@ def without_report_text(command):
 
 # The engine, its settings and run state. The coding tool's own files are in its adapter.
 FACTORY_FILE = re.compile(
-    r"(?:^|/)\.factory(?:/(?:\*+|(?:factory|guard|paths|rules|sources)\.py|skill\.md|(?:adapters|roles)(?:/.*)?|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh"
+    r"(?:^|/)\.factory(?:/(?:\*+|(?:factory|guard|paths|rules|sources)\.py|(?:skill|writing)\.md|(?:adapters|roles)(?:/.*)?|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh"
     r"|runs(?:/(?:\*+|ACTIVE|(?:requests|guarded)(?:/.*)?)?)?)?)?$"
     r"|^(?:\$\{?\w+\}?/)?state\.json$|\.factory/runs/.*state\.json$")
 WORKER_MAY_READ = re.compile(
