@@ -1,6 +1,6 @@
 # Version 2.0: one factory, several coding agents
 
-Status: **in progress**, steps 1 to 3a are built, and 3b in part. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
+Status: **in progress**. Steps 1 to 3a and most of 3b are released in **1.1.0**, for Claude Code only. Version 2.0 is the one that adds Codex CLI. New work on it happens on `feature/v2.0`.
 
 ## Goal
 
@@ -164,7 +164,11 @@ Together about 15-18% was expected on a clean run like that one. A run with repa
 | No memory agent | 7% | Yes |
 | The other agents: fewer calls each | 16% | **Not shown.** None was blocked by mistake this time, but the request was also a little simpler (amounts with two decimals instead of exact ones), and runs vary. |
 
-So about 19% can be put down to 2.0, close to the goal of 20%. It is one run against one run, so it shows that this works, not how much it saves on average. The checks were as thorough as before: the verifier broke the code in 6 ways, and all were caught.
+So about 19% can be put down to 2.0, close to the goal of 20%.
+
+**Second live run (2026-12-24),** the same request in a worktree session: 627k tokens, passed without repairs. The mode, the approval and the guards worked there, and the hook came with all 6 agents again.
+
+Three single runs show that this works, not how much it saves on average. The checks were as thorough as before: the verifier broke the code in 6 ways, and all were caught.
 
 ### Ponytail and caveman
 
@@ -218,7 +222,7 @@ About 72% of the trial's cost was reading, so this is the right place to look. B
 - `state.json` gets a version number. A run started with 1.x must be finished or aborted first, as today.
 - Agent files edited by hand would be overwritten. The installer names them and stops until the user agrees.
 
-It is 2.0 and not 1.x because the installed files and the place to customise agents change.
+It is 2.0 because a second coding tool changes what gets installed and how a project chooses its tools. The new place for prompts already came with 1.1.0.
 
 ## Steps
 
@@ -236,7 +240,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | 3a | **Model tiers** in the role files and `profile.json` | Built: tests cover a weaker and an unknown model. Reading the model works on all 7 agents of the first real run. |
 | 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | Partly built, and one live run done. Open: shorter reports, and the comparison on three requests, at least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** (also: the engine's own messages still say `/factory`) | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |
-| 5 | **Installer and move from 1.x** | Updating a real 1.x project loses nothing; running it twice changes nothing |
+| 5 | **Installer and move from 1.x** (models chosen in agent files are already kept since 1.1.0) | Updating a real 1.x project loses nothing; running it twice changes nothing |
 | 6 | **Trial and release** | A real run in each tool, in every mode; docs updated; `v2.0.0` tagged |
 
 **Tests:** one shared set describes what every tool must block and allow. Each adapter runs it with hook data recorded from the real tool, so a third tool starts with a ready checklist.
@@ -264,11 +268,11 @@ GitHub Copilot CLI looks like the easiest third tool: its docs say hooks can blo
 - The strongest model included in the plan for design, planning, review, verification and grading.
 - ASD-STE100 principles for requirements, designs, plans and reports. Compact JSON instead of TOON.
 - Headroom and context-mode are not built in.
+- 1.0.0 is released, and the finished steps are released as 1.1.0 instead of waiting for Codex.
 
 **Still needed:**
 
 1. Who can run Codex CLI for steps 0b and 6? It needs a paid ChatGPT plan or an API key, or a volunteer who has one. Nothing here has been tried in Codex yet.
-2. Should today's version be tagged `v1.0.0` first, so users have a stable version to stay on?
 
 [hooks]: https://developers.openai.com/codex/hooks
 [schema]: https://github.com/openai/codex/blob/main/codex-rs/hooks/schema/generated/pre-tool-use.command.input.schema.json

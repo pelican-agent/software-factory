@@ -11,6 +11,7 @@ format, and writes the agents and the factory command as files that tool loads. 
     WORDS                                what stands for each {{word}} in roles/ and skill.md
     KEY, MODELS                          its name in profile.json, and the model for each tier
     accepts_model, same_model, model_note  checks and advice about a model's name
+    model_edited_in                      a model the user once chose by editing an agent file
     read_usage                           what a transcript says about models and tokens
     read_event                           hook input to Event
     refuse_call, add_note, hold          answers to a hook

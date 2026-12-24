@@ -60,7 +60,7 @@ python3 tests/test_modes.py Shipping
 - **A prompt change needs a reason.** Say in the pull request which run made you change it.
 - **Standard library only,** and it must work on Python 3.9.
 - **Keep it simple.** Clear names, small functions. Docstrings say what the code doesn't.
-- **Update the docs** and add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md) when users will notice the change.
+- **Update the docs** and add a line under "Unreleased" at the top of [CHANGELOG.md](CHANGELOG.md), adding that heading if it is missing, when users will notice the change.
 
 ## Pull requests
 

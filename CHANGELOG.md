@@ -1,15 +1,34 @@
 # Changelog
 
-Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no numbered releases yet.
+Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## [1.1.0] - 2026-12-24
+
+To update a project, run `attach.sh` on it again. Finish or abort any active run first.
 
 ### Added
 
+- Learned rules can live in `AGENTS.md`: `python3 .factory/factory.py rules-file AGENTS.md`.
+- Choose the model per agent or tier with `python3 .factory/factory.py models`. The report names the model each agent really ran on and points out when it isn't the chosen one. Models you had chosen by editing the agent files are kept.
 - The report and `python3 .factory/factory.py usage` show the tokens each agent used.
 - An agent can start with a skill you have installed, set under `skills` in `profile.json`.
-- Choose the model per agent or tier with `python3 .factory/factory.py models`. The report names the model each agent really ran on and points out when it isn't the chosen one.
-- Learned rules can live in `AGENTS.md`: `python3 .factory/factory.py rules-file AGENTS.md`.
+
+### Changed
+
+- Runs use fewer tokens: the next step comes along with each agent's answer, and the memory agent runs only when something went wrong or an agent reports a lesson. This adds a sixth hook, which runs on every message and can't block one.
+- Agent and command prompts now live in `.factory/roles/` and `.factory/skill.md`. The files in `.claude/` are generated from them with `python3 .factory/factory.py generate`, so edit the sources. As before, an update replaces edited prompts.
+- Typing `/factory approve` counts only for the version of the design you were shown last, and only on its own: `approve, but ...` approves nothing.
+
+### Fixed
+
+- Attaching to a project that has an `AGENTS.md` but no `CLAUDE.md` no longer makes Claude Code stop reading the `AGENTS.md`. If that happened to a project with 1.0.0, run `python3 .factory/factory.py rules-file AGENTS.md` there.
+
+## [1.0.0] - 2026-12-24
+
+The first numbered release. Everything below came after the initial commit.
+
+### Added
+
 - Design approval: the factory compares options, and nothing is built until you approve the design. A principal engineer agent reviews risky ones first.
 - Modes: `--read-only`, `--commit` and `--push`. The default still leaves changes uncommitted.
 - Personalised API and database tests with `--flows`, and Grafana log checks with `--logs`. Both run only when you ask.
@@ -18,9 +37,6 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Changed
 
-- Runs use fewer tokens: the next step comes along with each agent's answer, and the memory agent runs only when something went wrong or an agent reports a lesson.
-- Typing `/factory approve` counts only for the version of the design you were shown last, and only on its own: `approve, but ...` approves nothing.
-- Agent and command prompts now live in `.factory/roles/` and `.factory/skill.md`. The files in `.claude/` are generated from them with `python3 .factory/factory.py generate`.
 - Workers follow explicit standards for simplicity, naming and docstrings.
 - Acceptance criteria and checks are frozen during a run, together with the evals.
 - A report counts only for the code it names.
@@ -28,7 +44,6 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
-- Attaching to a project that has an `AGENTS.md` but no `CLAUDE.md` no longer makes Claude Code stop reading the `AGENTS.md`.
 - The desktop app's progress list works during a run.
 - Agents are no longer blocked for writing a report that mentions a blocked command, for using a copy of a factory file, or for `git archive`.
 - In the desktop app, a run in a worktree session ignored `--commit` and `--push`, couldn't record your design approval, and ran without its guards. Hooks now find the run in whichever worktree it is.
@@ -42,6 +57,5 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 - The guard for the factory's own files now looks at what a command writes to. It also catches deleting the whole folder, paths held in variables, and tools such as `perl -pi`, `ln` and `dd`.
 - Agents can't read stored database credentials, run database clients directly, or change data through a connector's SQL.
 
-## 2026-12-24
-
-- Initial release.
+[1.1.0]: https://github.com/rrvrs/software-factory/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/rrvrs/software-factory/releases/tag/v1.0.0

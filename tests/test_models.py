@@ -48,6 +48,20 @@ class Choosing(ModelsTest):
         self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
         self.assertEqual(self.in_file("judge"), "claude-opus-5-5")
 
+    def test_models_edited_in_the_files_of_1_0_0_become_settings(self):
+        """The README of 1.0.0 told people to do that, so an update must not put them back on a dearer model."""
+        for agent, model in (("judge", "sonnet"), ("worker", "haiku"), ("verifier", "opus"), ("memory", "nonsense")):
+            path = self.repo / f".claude/agents/factory-{agent}.md"
+            lines = [line for line in path.read_text().splitlines() if not line.startswith("# Generated")]
+            path.write_text("\n".join(f"model: {model}" if line.startswith("model: ") else line for line in lines))
+        out = self.sh(str(KIT / ".factory/attach.sh"), str(self.repo)).stdout
+        self.assertIn("kept the models you had chosen in the agent files: judge=sonnet, worker=haiku", out)
+        self.assertEqual(self.setting(), {"claude": {"judge": "sonnet", "worker": "haiku"}})
+        self.assertEqual([self.in_file(name) for name in ("judge", "worker", "verifier", "memory")], ["sonnet", "haiku", "opus", "sonnet"])
+        self.factory("models", "judge=")
+        self.assertNotIn("kept", self.factory("generate"))
+        self.assertEqual(self.in_file("judge"), "opus")
+
     def test_mistakes_are_refused_and_change_nothing(self):
         for change, because in (("judge=opsu", "not a model name"), ("jugde=opus", "not for 'jugde'"), ("opus", "name=model"),
                                 ("judge=opus\nname: x", "not a model name"), ("judge=gpt-6", "not a model name")):

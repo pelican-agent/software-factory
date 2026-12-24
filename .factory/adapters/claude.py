@@ -148,6 +148,12 @@ def agent_file(role, model, skills=()):
     return f"{FOLDER}/agents/{role.name}.md", with_header(role, lines)
 
 
+def model_edited_in(text):
+    """The model line of an agent file from before these files were generated, when editing it was the way to choose."""
+    model = re.search(r"^model: *(\S+) *$", text.split("\n---\n", 1)[0], re.M)
+    return model.group(1) if model and "# Generated from" not in text else None
+
+
 def skill_file(skill):
     lines = [f"name: {skill.name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
              "disable-model-invocation: true"]

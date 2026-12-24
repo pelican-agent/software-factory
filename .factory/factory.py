@@ -608,10 +608,26 @@ def replace_generated(before):
             print(f"{rel} was edited by hand, so it was left alone. Make this change there yourself.")
 
 
+def adopt_edited_models():
+    """Before 1.1.0, models were chosen by editing the agent files. Turn that into settings before writing them anew."""
+    settings, adopted = model_settings(), {}
+    for role in read_roles(tool_words()):
+        name, path = short_name(role.name), ROOT / tool.agent_file(role, "")[0]
+        model = tool.model_edited_in(path.read_text(encoding="utf-8")) if path.exists() else None
+        if model and tool.accepts_model(model) and model != agent_models()[role.name] and name not in settings:
+            adopted[name] = model
+    if adopted:
+        current = load(PROFILE) or {}
+        save(PROFILE, {**current, "models": {**(current.get("models") or {}), tool.KEY: {**settings, **adopted}}})
+        print("kept the models you had chosen in the agent files: " + ", ".join(f"{name}={model}" for name, model in adopted.items()))
+
+
 def cmd_generate(a):
     """Write the agents and the factory command as files the coding tool loads."""
     if active_id():
         raise Refused(f"run {active_id()} is active; its agents can't change during it")
+    if not a.keep:
+        adopt_edited_models()
     files, written, kept = tool_files(), [], []
     for rel, text in files.items():
         path = ROOT / rel

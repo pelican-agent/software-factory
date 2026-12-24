@@ -10,7 +10,7 @@ This is a one-person project, so there is no guaranteed response time. You will 
 
 ## Supported versions
 
-Only the latest code on `main` gets fixes.
+Only the latest release gets fixes.
 
 ## What counts
 
