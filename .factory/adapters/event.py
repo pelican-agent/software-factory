@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
 """What happened in a coding tool, in words that fit all of them."""
-from dataclasses import dataclass, field
-from typing import Optional
+from typing import NamedTuple, Optional
 
 # before_tool   an agent is about to use a tool
 # after_question  the user answered a question
@@ -19,8 +18,7 @@ KINDS = {"pre": "before_tool", "post": "after_question", "command": "user_comman
 ACTIONS = ("shell", "read", "search", "edit", "connector", "question", "display", "other")
 
 
-@dataclass(frozen=True)
-class Event:
+class Event(NamedTuple):  # not a dataclass: importing those adds 20 ms to every hook call
     kind: str
     session: Optional[str]
     working_folder: Optional[str]
@@ -31,8 +29,8 @@ class Event:
     command: str = ""  # shell only
     paths: tuple = ()  # read, search and edit; an edit can name several files
     operation: str = ""  # connector only: the call without the service it belongs to
-    inputs: dict = field(default_factory=dict)
-    answers: dict = field(default_factory=dict)  # after_question: question text to the user's choice
+    inputs: dict = {}
+    answers: dict = {}  # after_question: question text to the user's choice
     typed: str = ""  # user_command: what followed the command's name
     busy: bool = False  # stop: agents are still working in the background
     held_before: bool = False  # agent_stop: it was already sent back once
