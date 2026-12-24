@@ -1,96 +1,167 @@
-# Software factory for Claude Code
+# Software Factory
 
-Give it a request or a Jira ticket. It asks its questions, shows you the design to approve, then codes, verifies and grades on its own, and leaves the result **uncommitted** in your working tree for you to review. It can also only investigate, or commit and push, if you say so.
+[![CI](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
 
-Attach it to any project with one command. Python standard library only.
+Turn a request or a Jira ticket into reviewed, tested code. A team of AI agents designs, builds, verifies and grades the change. You approve the design before any code is written, and a small engine enforces the rules, so a pass doesn't rest on an agent's word.
 
-> Early software. The engine and hooks are tested; the agent prompts have had little real-world use. Expect to tune them, and read the diff before you commit.
+It runs in [Claude Code](https://code.claude.com/docs) today. Version 2.0 is planned to add other coding agents, starting with Codex CLI.
 
-## Quick start
+> [!WARNING]
+> **Early software.** The engine and hooks are well tested, but the agent prompts have had little real-world use. Read the diff before you ship it.
 
-You need [Claude Code](https://code.claude.com/docs) (desktop or terminal), Python 3.9+ and git, on macOS or Linux.
+## Contents
+
+[Features](#features) · [Requirements](#requirements) · [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Personalised tests](#personalised-tests) · [Safety](#safety) · [Configuration](#configuration) · [Updating and removing](#updating-and-removing) · [Contributing](#contributing)
+
+## Features
+
+- **You approve the design.** The factory compares realistic options and recommends one. Nothing is built until you agree.
+- **Tests come first.** Evals are written and frozen before the code, must fail at first, and stay hidden from the agents that write the code.
+- **You decide how far it goes.** Investigate only, leave changes uncommitted, commit to a new branch, or push it.
+- **Your own API and database tests,** run only when you ask.
+- **It learns.** Mistakes become short rules in your `CLAUDE.md`.
+- **Nothing to install** beyond Python's standard library.
+
+## Requirements
+
+- macOS or Linux
+- [Claude Code](https://code.claude.com/docs), desktop or terminal
+- Python 3.9 or later, and git
+- Optional: the Atlassian connector for Jira tickets, `psql` for database tests, a Grafana connector for log checks
+
+Each run starts at least six agents, mostly on Opus, so it uses far more than a normal session. See [Configuration](#configuration) to spend less.
+
+## Install
 
 ```bash
 git clone https://github.com/rrvrs/software-factory.git
 software-factory/.factory/attach.sh "/path/to/your/repo"
 ```
 
-Open that repo in Claude Code:
+Open your repo in Claude Code and fit the factory to it, once:
 
+```text
+/factory setup
 ```
-/factory setup                       once per repo: fit the checks and notes to it
+
+Setup finds the commands that lint, test and build your repo, runs them once and shows you the result. It detects JavaScript, TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else it helps you list the commands.
+
+<details>
+<summary>What it adds to your repo</summary>
+
+- `.factory/`: the engine, your settings and the run folders
+- `.claude/agents/factory-*.md` and `.claude/skills/factory/`: the agents and the `/factory` command
+- `.claude/settings.json`: five hooks and a few allow rules
+- `CLAUDE.md`: a section for engineering rules
+
+Your existing settings and text are kept.
+
+</details>
+
+## Usage
+
+```text
 /factory add a --json flag to export
-/factory PROJ-123                    needs the Atlassian connector
-/factory status | resume | abort
+/factory PROJ-123
+/factory --read-only why is the export slow
 ```
 
-### Modes
+It asks its questions once, shows you the design to approve, then works alone and reports back.
 
-| Type | Result |
+| Command | Result |
 |---|---|
-| `/factory --read-only why is export slow` | Investigates, runs the checks and reports. The run fails if the code changed. |
-| `/factory add a --json flag` | Verified changes, left uncommitted. The default. |
-| `/factory --commit add a --json flag` | Verified changes, committed to a new `factory/...` branch |
-| `/factory --push add a --json flag` | The same, and pushes that branch |
+| `/factory <request>` | Verified changes, left **uncommitted** for you to review |
+| `/factory --read-only <request>` | A report. The run fails if the code changed. |
+| `/factory --commit <request>` | Verified changes, committed to a new `factory/...` branch |
+| `/factory --push <request>` | The same, and pushes that branch |
+| `/factory status`, `resume`, `abort` | Show, continue or stop a run |
 
-Add `--flows create-order` or `--flows all` to also run your [personalised tests](#personalised-tests), and `--logs` to check their logs.
+Add `--flows <names>` to run your [personalised tests](#personalised-tests), and `--logs` to check their logs.
 
-Options go before the request. Type them each time; there is no setting to always push. `--commit` and `--push` need a clean working tree. Your own git hooks and signing apply. It never force-pushes, never pushes to an existing branch, and doesn't open pull requests, but prints the command.
+- Options go before the request. Type them each time; there is no setting to always push.
+- `--commit` and `--push` need a clean working tree. Your own git hooks and signing apply.
+- It never force-pushes, never pushes to an existing branch, and doesn't open pull requests.
 
 ## How it works
+
+```mermaid
+flowchart LR
+    A[Requirements] --> B[Design]
+    B --> C{You approve}
+    C -->|change it| B
+    C -->|approve| D[Plan and evals]
+    D --> E[Code]
+    E --> F[Verify]
+    F --> G[Grade]
+    G --> H[Learn and report]
+    F -->|fails| D
+    G -->|fails| D
+```
 
 | Stage | Who | What |
 |---|---|---|
 | Requirements | your session | Reads the request, asks once, writes acceptance criteria |
 | Design | orchestrator | Compares the realistic options and recommends one |
-| Design review | principal engineer | Only for migrations, shared interfaces, security, new layers or close calls, or when you ask |
-| **Approval** | **you** | Approve, change or stop, before any code is written |
-| Plan and evals | orchestrator | Splits the work and writes the evals before any code exists |
-| Code | up to 3 workers in parallel | Each edits only its own task's files and can't see the evals |
-| Verify | verifier | Runs your checks, drives the program end to end, never edits code |
-| Grade | judge | Every eval and every criterion, against your original words |
-| Learn | memory | Turns mistakes into rules in `CLAUDE.md` |
+| Design review | principal engineer | Only for risky or close decisions, or when you ask |
+| **Approval** | **you** | Approve, change or stop |
+| Plan and evals | orchestrator | Splits the work and writes the evals |
+| Code | up to 3 workers at once | Each edits only its own task's files |
+| Verify | verifier | Runs your checks and drives the program end to end; never edits code |
+| Grade | judge | Checks every eval and criterion against your original words |
+| Learn | memory | Turns mistakes into rules |
 
 A failed verdict opens a repair round, three at most. Then it stops and tells you what still fails.
 
 ## Personalised tests
 
-`/factory setup` can turn your own API flows into tests: call the service, then check the rows in the database.
+Setup can turn your own API flows into tests: call the service, then check the rows in the database.
 
-- **They run only when you ask,** with `--flows`, in plain words, or outside a run with `python3 .factory/factory.py flow run create-order`. `CLAUDE.md` lists them, so any later session knows they exist.
-- **The engine runs them,** not an agent. Once asked for, they must pass on the final code before the run can finish.
-- **Passwords stay in `~/.pgpass`.** `psql` reads them; the factory never shows or stores them. Hosts and users stay in `.factory/local.json`, which git ignores. API tokens are named by environment variable.
-- **Database access is read-only,** one query at a time. Databases and services marked as production are refused. The API calls themselves can write, so point them at dev or staging.
+- **Only when you ask,** with `--flows`, in plain words, or outside a run:
 
-**Logs, also only when you ask:** add `--logs` to look up each flow's request in Grafana, if that connector is available in your session. Having Grafana connected never triggers it. If it can't be reached, you decide whether to go on, and the report says "not verified". An agent does the lookup, so this is weaker proof than the API and database checks.
+  ```bash
+  python3 .factory/factory.py flow run create-order
+  ```
 
-You need `psql`; other databases aren't supported yet. The format is in [.factory/README.md](.factory/README.md#personalised-tests).
+- **Passwords stay in `~/.pgpass`.** The factory never shows or stores them. Hosts and users stay in a file that git ignores.
+- **Database access is read-only,** and production is refused. The API calls themselves can write, so point them at dev or staging.
+- **Logs are a separate request.** `--logs` looks them up in Grafana. If it can't be reached, the report says "not verified".
 
-## What is enforced by code
+Only Postgres is supported so far. See the [file format](.factory/README.md#personalised-tests).
 
-A small engine (`.factory/factory.py`) and Claude Code hooks hold the line, so these don't depend on an agent's word:
+## Safety
 
-- No agent can commit, push, publish, deploy or write through a connector. Only the engine commits, after every gate has passed, and only if you typed `--commit` or `--push`.
-- No plan, evals or code before you approve the design. A change to the design needs your approval again.
-- Workers can't edit files their task doesn't own.
-- Evals, criteria and checks are frozen before coding, and evals must fail first.
-- A PASS is refused while a check or eval fails or a changed file belongs to no task, and counts only for the exact code it was given on.
-- Checks that already fail stop the run until you decide.
-- Personalised tests you didn't ask for can't run during a run.
+The engine and hooks enforce these, whatever an agent says:
 
-**This is a guardrail, not a sandbox.** Shell commands are matched by pattern, so an unusual one can get through. Don't run it where the shell can reach production credentials.
+- No agent can commit, push, publish, deploy or write through a connector. Only the engine commits, after every check has passed, and only if you typed `--commit` or `--push`.
+- No plan, evals or code before you approve the design. Changing the design needs your approval again.
+- Workers can't edit files outside their task.
+- Criteria, checks and evals can't change once the work has started, except to correct a wrong eval, which the report shows you.
+- A pass is refused while a check or eval fails, and counts only for the exact code it was given on.
 
-Each run starts at least six agents, mostly on Opus by default, so it uses far more than a normal session. Change the `model` lines in `.claude/agents/factory-*.md` to spend less.
+> [!IMPORTANT]
+> **This is a guardrail, not a sandbox.** Shell commands are matched by pattern, so an unusual one can get through. Don't run it where the shell can reach production credentials.
 
-## What it adds to your repo
+Found a way around a guard? Please report it privately, as described in [SECURITY.md](SECURITY.md).
 
-`.factory/`, `.claude/agents/factory-*.md`, `.claude/skills/factory/`, five hooks and a few allow rules in `.claude/settings.json`, and a section in `CLAUDE.md`. Existing settings and text are kept. [.factory/README.md](.factory/README.md) covers tuning, updating and removing it.
+## Configuration
 
-It detects JavaScript/TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else, `/factory setup` helps you list the checks.
+`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. To spend less, change the `model` line in `.claude/agents/factory-*.md`.
+
+The [reference](.factory/README.md) covers every setting, folders without git, worktrees and damaged runs.
+
+## Updating and removing
+
+To update, pull this repo and run `attach.sh` on your project again. Your settings, runs and learned rules are kept, but edits to the agent files are overwritten. Finish or abort any active run first.
+
+To remove it, delete `.factory`, `.claude/agents/factory-*` and `.claude/skills/factory`, then the hook entries that call `.factory/factory.py` in `.claude/settings.json`.
 
 ## Contributing
 
-Run `tests/engine.sh`, `tests/no_git.sh` and `python3 -m unittest discover -s tests`; no dependencies or API key needed. A new guard needs a test for what it blocks and one for what it must still allow. If you change a prompt, say in the pull request what run made you change it.
+Bug reports, ideas and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and please follow the [code of conduct](CODE_OF_CONDUCT.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+Use [issues](https://github.com/rrvrs/software-factory/issues) for questions too. [@rrvrs](https://github.com/rrvrs) maintains the project and reviews every change.
 
 ## License
 
