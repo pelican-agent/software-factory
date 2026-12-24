@@ -13,16 +13,35 @@ It runs in [Claude Code](https://code.claude.com/docs) today. Version 2.0 is pla
 
 ## Contents
 
-[Features](#features) · [Requirements](#requirements) · [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Personalised tests](#personalised-tests) · [Safety](#safety) · [Configuration](#configuration) · [Updating and removing](#updating-and-removing) · [Contributing](#contributing)
+[About](#about) · [Features](#features) · [Example](#example) · [Requirements](#requirements) · [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Personalised tests](#personalised-tests) · [Safety](#safety) · [Configuration](#configuration) · [Updating and removing](#updating-and-removing) · [Contributing](#contributing)
+
+## About
+
+When one agent plans a change, writes it and tests it, a wrong assumption can survive all three steps. Software Factory gives those jobs to separate agents, each starting with a fresh context. The one that writes the code doesn't see the evals that grade it, and the ones that check it judge the result against your original words.
+
+You answer its questions once and approve the design. From there it runs on its own: it plans the work, writes the evals, builds, verifies, grades and repairs, and hands you a report. It is for developers who use Claude Code and want changes they can trust. For a typo, a normal session is enough.
 
 ## Features
 
 - **You approve the design.** The factory compares realistic options and recommends one. Nothing is built until you agree.
-- **Tests come first.** Evals are written and frozen before the code, must fail at first, and stay hidden from the agents that write the code.
+- **Tests come first.** Evals are written and frozen before the code, refused if they already pass, and hidden from the agents that write the code.
 - **You decide how far it goes.** Investigate only, leave changes uncommitted, commit to a new branch, or push it.
 - **Your own API and database tests,** run only when you ask.
 - **It learns.** Mistakes become short rules in your `CLAUDE.md` or `AGENTS.md`.
 - **Nothing to install** beyond Python's standard library.
+
+## Example
+
+A real run on a small sample project, from `/factory --commit add a --json option to the list command`:
+
+| | |
+|---|---|
+| **Design** | Two options compared, the simpler one recommended, reviewed by the principal engineer and approved by the user |
+| **Code** | 3 files, 79 lines added, 59 of them tests |
+| **Verifier** | Broke the new code in 10 ways to see if the tests notice (they did, every time), and compared 96 runs of the old and new program |
+| **Evals** | 7 of the 8 scripted ones failed before the work; the other guards existing behaviour. All 8 passed after, and the judge passed the ninth, on the README. |
+| **Result** | Passed without repairs in under 7 minutes, committed to a new branch |
+| **Cost** | 6 agents, about 627,000 tokens counted as plain input |
 
 ## Requirements
 
@@ -147,7 +166,7 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 
 ## Configuration
 
-`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. 
+`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds.
 
 The agents that design, verify and grade run on `opus`, which is always the latest Opus. Workers use your session's model, and the rest use `sonnet`. To see or change that:
 
