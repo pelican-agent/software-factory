@@ -4,7 +4,7 @@
 # Attach the software factory to any project:
 #   attach.sh                     the current folder
 #   attach.sh "/path/to/repo" ...  one or more others
-# Run it again to update. A project's profile.json, runs, other settings and CLAUDE.md rules are kept.
+# Run it again to update. A project's profile.json, runs, other settings and learned rules are kept.
 set -eu
 src=$(cd "$(dirname "$0")/.." && pwd -P)
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
@@ -37,11 +37,12 @@ if [ "$src" != "$dst" ]; then
   cp "$src"/.factory/*.py "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$src/.factory/skill.md" "$dst/.factory/"
   cp "$src"/.factory/adapters/*.py "$dst/.factory/adapters/"
   cp "$src"/.factory/roles/*.md "$dst/.factory/roles/"
-  python3 "$dst/.factory/factory.py" generate
+  keep=
 else
-  python3 "$dst/.factory/factory.py" generate --keep  # agent files the user has edited stay as they are
+  keep=--keep  # agent files the user has edited stay as they are
 fi
 python3 "$dst/.factory/factory.py" init
+python3 "$dst/.factory/factory.py" generate $keep
 python3 - "$dst" <<'PY'
 import json, sys
 from pathlib import Path
@@ -68,26 +69,8 @@ for rule in ["Bash(python3 .factory/factory.py *)"] + [f"Bash({c['run']})" for c
     if rule not in allow:
         allow.append(rule)
 path.write_text(json.dumps(cfg, indent=2) + "\n")
-
-md = root / "CLAUDE.md"
-text = md.read_text() if md.exists() else "# CLAUDE.md\n"
-if "<!-- factory:rules:start -->" not in text:
-    docs = json.loads((root / ".factory/profile.json").read_text()).get("conventions", [])
-    line = f"Read {docs[0]} before changing code.\n\n" if docs and not md.exists() else ""
-    text = text.rstrip() + "\n\n" + line + """## Engineering rules
-
-- Always run the verifier before committing. During a factory run no agent commits; the engine does, only if the user chose it.
-- Never skip an eval, edge cases least of all, and never weaken a test or eval to make it pass.
-
-### Learned from past factory runs
-
-Maintained by the factory-memory agent. Edit or delete rules freely.
-
-<!-- factory:rules:start -->
-<!-- factory:rules:end -->
-"""
-    md.write_text(text)
 PY
+python3 "$dst/.factory/factory.py" rules-file
 echo "attached to $dst"
 [ -e "$dst/.git" ] || echo "note: no git here. The factory keeps its own baseline, but run git init before you commit or push."
 echo "next: open that folder in Claude Code and run /factory setup, then /factory <what to build>"

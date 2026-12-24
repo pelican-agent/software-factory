@@ -6,6 +6,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
+- Learned rules can live in `AGENTS.md`: `python3 .factory/factory.py rules-file AGENTS.md`.
 - Design approval: the factory compares options, and nothing is built until you approve the design. A principal engineer agent reviews risky ones first.
 - Modes: `--read-only`, `--commit` and `--push`. The default still leaves changes uncommitted.
 - Personalised API and database tests with `--flows`, and Grafana log checks with `--logs`. Both run only when you ask.
@@ -14,6 +15,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Changed
 
+- Typing `/factory approve` counts only for the version of the design you were shown last, and only on its own: `approve, but ...` approves nothing.
 - Agent and command prompts now live in `.factory/roles/` and `.factory/skill.md`. The files in `.claude/` are generated from them with `python3 .factory/factory.py generate`.
 - Workers follow explicit standards for simplicity, naming and docstrings.
 - Acceptance criteria and checks are frozen during a run, together with the evals.
@@ -22,6 +24,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
+- Attaching to a project that has an `AGENTS.md` but no `CLAUDE.md` no longer makes Claude Code stop reading the `AGENTS.md`.
 - The desktop app's progress list works during a run.
 - Agents are no longer blocked for writing a report that mentions a blocked command, for using a copy of a factory file, or for `git archive`.
 - In the desktop app, a run in a worktree session ignored `--commit` and `--push`, couldn't record your design approval, and ran without its guards. Hooks now find the run in whichever worktree it is.

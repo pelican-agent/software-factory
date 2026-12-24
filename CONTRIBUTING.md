@@ -45,6 +45,7 @@ python3 tests/test_modes.py Shipping
 | `.factory/factory.py` | The engine: run state, gates, commit and push |
 | `.factory/guard.py` | Who may do what during a run |
 | `.factory/adapters/` | Everything specific to one coding tool. Nothing else may name it; a test checks that. |
+| `.factory/rules.py` | The factory's section in `CLAUDE.md` or `AGENTS.md` |
 | `.factory/paths.py` | Worktrees and file patterns |
 | `.factory/flows.py` | Personalised API and database tests |
 | `.factory/attach.sh` | Installs or updates the factory in a project |

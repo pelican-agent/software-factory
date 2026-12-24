@@ -1,6 +1,6 @@
 # Version 2.0: one factory, several coding agents
 
-Status: **in progress**, steps 1 and 2 are built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
+Status: **in progress**, steps 1 to 3 are built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
 
 ## Goal
 
@@ -60,6 +60,7 @@ Codex also protects `.git` from writes in its own sandbox. That is stronger than
   guard.py              who may do what                 (no tool names)
   paths.py              worktrees and file patterns     (no tool names)
   flows.py              unchanged
+  rules.py              the section in the rules file     (no tool names)
   sources.py            reads the roles and the skill    (no tool names)
   adapters/event.py     the neutral event
   adapters/claude.py    Claude Code <-> neutral events, and its installer
@@ -83,7 +84,7 @@ An action the adapter can't classify is refused for factory agents during a run.
 
 **Rules file.** Projects that use only Claude Code keep `CLAUDE.md`. With Codex, rules live in `AGENTS.md`, and `CLAUDE.md` imports it with `@AGENTS.md`, so nothing is kept twice.
 
-**Approval.** Typing `approve` after the factory command works in both tools. Claude Code keeps the click as well.
+**Approval.** Typing `approve` after the factory command works in both tools. Claude Code keeps the click as well. A click answers a question that names the version of the design; typed words count only for the version shown last.
 
 ### Codex needs care here
 
@@ -206,7 +207,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | 0b | **Prove Codex can work.** A small throwaway probe | The six points above, and agent identity in `PreToolUse`, are answered with recorded hook data. If identity is missing, stop and revisit option B. |
 | 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | Built: existing tests pass unchanged, a test keeps tool names out, and 84,097 recorded answers match. `CLAUDE.md` is still named until step 3. |
 | 2 | **One source for roles and the skill,** Claude files generated from it | Built: all 8 files have the same instructions and settings as before, and Claude Code loads them |
-| 3 | **Rules file setting and typed approval** | Tests cover both file layouts and both ways to approve |
+| 3 | **Rules file setting and typed approval** | Built: tests cover both layouts, moving between them, and both ways to approve. Default installs are byte for byte the same. |
 | 3a | **Model tiers** in the role files and `profile.json` | The report names the model each agent used; tests cover a missing model |
 | 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | At least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** (also: the engine's own messages still say `/factory`) | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |

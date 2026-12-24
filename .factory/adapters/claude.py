@@ -11,8 +11,9 @@ FOLDER = ".claude"
 # What it loads from the project: settings with the hooks, agents and skills.
 OWN_FILES = re.compile(r"(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills)[^/]*(?:/.*)?)?)?$")
 ASK_WITH = "AskUserQuestion"
-WORDS = {"command": "/factory", "arguments": "$ARGUMENTS", "session": "${CLAUDE_SESSION_ID}", "ask_with": ASK_WITH,
-         "rules_file": "CLAUDE.md", "load_connectors": ", loading them with ToolSearch if needed"}
+RULES_FILES = ("CLAUDE.md", "AGENTS.md")
+WORDS = {"command": "/factory", "arguments": "$ARGUMENTS", "session": "${CLAUDE_SESSION_ID}",
+         "rules_file": RULES_FILES[0], "load_connectors": ", loading them with ToolSearch if needed"}
 
 ACTIONS = {"Bash": "shell", "PowerShell": "shell", "Read": "read", "Grep": "search", "Glob": "search",
            "Edit": "edit", "Write": "edit", "NotebookEdit": "edit", ASK_WITH: "question",
@@ -85,3 +86,26 @@ def skill_file(skill):
     lines = [f"name: {skill.name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
              "disable-model-invocation: true"]
     return f"{FOLDER}/skills/{skill.name}/SKILL.md", with_header(skill, lines)
+
+
+def rules_file_in_use(root):
+    """AGENTS.md when the project has only that, or a CLAUDE.md that is a link to it."""
+    own, shared = (root / name for name in RULES_FILES)
+    return shared.name if shared.exists() and (not own.exists() or own.samefile(shared)) else own.name
+
+
+def load_rules_from(root, name):
+    """Make Claude Code read the rules file. Returns what was changed, or None.
+
+    It reads AGENTS.md by itself only in newer versions and only while there is no CLAUDE.md, so
+    CLAUDE.md imports it.
+    """
+    own = root / RULES_FILES[0]
+    if name == own.name or (own.exists() and own.samefile(root / name)):
+        return None
+    text = own.read_text(encoding="utf-8") if own.exists() else ""
+    if re.search(rf"^@(?:\./)?{re.escape(name)}\s*$", text, re.M):
+        return None
+    rest = "" if text.strip() in ("", f"# {own.name}") else "\n" + text
+    own.write_text(f"@{name}\n{rest}", encoding="utf-8")
+    return f"{own.name} now imports {name}"
