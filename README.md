@@ -1,5 +1,7 @@
 # Software Factory
 
+![From request to verified code: a factory line with five stations, which are design, you approve, build, verify and grade.](docs/social-preview.png)
+
 [![CI](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
