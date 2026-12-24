@@ -33,7 +33,8 @@ A failed verdict opens a repair round, three at most. After that the run stops a
 - **Tune it:** `.factory/profile.json` holds the checks, convention files, notes for the agents, files to ignore, worker count and repair rounds. Agent prompts are in `.claude/agents/factory-*.md`.
 - **Another repo:** `.factory/attach.sh "/path/to/repo"`, then `/factory setup` there. Several paths work; so does running it again to update.
 - **No git:** the factory keeps a private baseline in `.factory/snapshot.git`. `python3 .factory/factory.py diff` shows the change either way.
-- **Worktrees:** a new worktree has these files only if you commit them.
+- **Worktrees:** a run belongs to the worktree it was started in, and its result stays there. A new worktree has these files only if you commit them.
+- **"The hooks did not see this command":** the guards aren't active, so nothing may start. Trust the folder, then open a new session in it.
 - **Damaged run:** `python3 .factory/factory.py abort --force --reason "..."` closes it and leaves the code alone.
 - **Remove it:** delete `.factory`, `.claude/agents/factory-*`, `.claude/skills/factory`, and the hook entries that call `.factory/factory.py` in `.claude/settings.json`.
 

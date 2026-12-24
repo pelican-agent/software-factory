@@ -10,7 +10,9 @@ printf 'import unittest\nclass A(unittest.TestCase):\n    def test_a(self): pass
 y attach "$K/.factory/attach.sh" "$T/My project"
 [ -f .factory/profile.json ] && echo "ok wrapper folder resolved" || bad wrapper
 y "unittest, not pytest" grep -q "python3 -m unittest discover -s tests -t ." .factory/profile.json
-F="python3 .factory/factory.py"; y start $F start "Greet" --session S; D=.factory/runs/$(cat .factory/runs/ACTIVE)
+F="python3 .factory/factory.py"
+seen(){ echo '{"session_id":"S","tool_name":"Bash","tool_input":{"command":"python3 .factory/factory.py start x"}}' | $F hook pre; }
+seen; y start $F start "Greet" --session S; D=.factory/runs/$(cat .factory/runs/ACTIVE)
 git --git-dir=.factory/snapshot.git ls-tree -r HEAD --name-only | grep -qE 'env|rdb|pyc|factory|claude' && bad "snapshot leaks" || echo "ok snapshot clean"
 printf -- '- AC1: x\n' > $D/requirements.md; y baseline $F checks --baseline
 echo '{"tasks":[{"id":"T1","title":"t","goal":"g","files":["app/greet.py"],"done_when":"d","covers":["AC1"]}]}' > $D/plan.json
@@ -29,7 +31,7 @@ echo 'def hi(): return 1' > app/greet.py; echo y > dump.rdb
 [ "$($F diff --names)" = app/greet.py ] && echo "ok diff" || bad diff
 y done $F task-done T1; y checks $F checks; C=$(sed -n "s/^Code: //p" "$T/o"); echo "Code: $C" | tee $D/verifier/report.md > $D/judge/report.md; y verifier $F record verifier PASS; y evals $F run-evals
 echo '{"code":"'$C'","requirements":[{"id":"AC1","met":true,"evidence":"e"}]}' > $D/judge/grades.json; y judge $F record judge PASS
-echo m > $D/memory/report.md; y memory $F record memory; y finish $F finish; y "second run" $F start two
+echo m > $D/memory/report.md; y memory $F record memory; y finish $F finish; seen; y "second run" $F start two --session S
 M="$T/mono"; mkdir -p "$M/services/api" "$M/web app"; cd "$M"; git init -q; touch services/api/go.mod; echo '{"scripts":{"test":"x"}}' > "web app/package.json"
 y "attach monorepo" "$K/.factory/attach.sh"
 y "monorepo checks" python3 -c "import json;r=[c['run'] for c in json.load(open('.factory/profile.json'))['checks']];assert 'cd services/api && go test ./...' in r and \"cd 'web app' && npm run test\" in r, r"

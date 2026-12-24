@@ -24,8 +24,10 @@ P
  out=$($F hook pre < $X/in); got=allow; case "$out" in *deny*) got=deny;; esac
  if [ $got = $1 ]; then echo "ok $1 $2 $3 $(echo $4|head -c 80)"; else echo "BAD want $1: $2 $3 $4 $out"; fails=$((fails+1)); fi; }
 hook allow main Bash '{"command":"git commit -m x"}'
-echo x>junk; no_ "dirty start" $F start "Sub" --session S; rm junk
-yes_ start $F start "Add sub" --session S; R=$(cat .factory/runs/ACTIVE); D=.factory/runs/$R
+no_ "start without hooks watching" $F start "Sub" --session S
+seen(){ echo '{"session_id":"S","cwd":".","tool_name":"Bash","tool_input":{"command":"python3 .factory/factory.py start x"}}' | $F hook pre; }
+echo x>junk; seen; no_ "dirty start" $F start "Sub" --session S; rm junk
+seen; yes_ start $F start "Add sub" --session S; R=$(cat .factory/runs/ACTIVE); D=.factory/runs/$R
 no_ "second start" $F start "x"
 printf '# x\n- AC1: sub works\n- AC2: rejects strings\n' > $D/requirements.md; $F next
 yes_ baseline $F checks --baseline; $F next

@@ -56,8 +56,8 @@ class FactoryTest(unittest.TestCase):
         path = self.repo / rel
         path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
 
-    def sh(self, *args, ok=True, stdin=None):
-        done = subprocess.run(args, cwd=self.repo, env=self.env, input=stdin, capture_output=True, text=True, timeout=60)
+    def sh(self, *args, ok=True, stdin=None, cwd=None):
+        done = subprocess.run(args, cwd=cwd or self.repo, env=self.env, input=stdin, capture_output=True, text=True, timeout=60)
         if ok:
             self.assertEqual(done.returncode, 0, f"{args}\n{done.stdout}{done.stderr}")
         return done
@@ -65,10 +65,20 @@ class FactoryTest(unittest.TestCase):
     def git(self, *args, **options):
         return self.sh("git", *args, **options).stdout.strip()
 
+    def announce(self, args):
+        """Claude Code's hook sees `start` and `resume` just before they run; returns the arguments to use."""
+        if args[0] == "start" and "--session" not in args:
+            args = (*args, "--session", SESSION)
+        if args[0] in ("start", "resume") and "--session" in args:
+            self.hook("pre", session=args[args.index("--session") + 1], tool_name="Bash",
+                      tool_input={"command": f"python3 .factory/factory.py {args[0]} ..."})
+        return args
+
     def factory(self, *args):
-        return self.sh("python3", ".factory/factory.py", *args).stdout
+        return self.sh("python3", ".factory/factory.py", *self.announce(args)).stdout
 
     def refused(self, *args, because):
+        args = self.announce(args)
         done = self.sh("python3", ".factory/factory.py", *args, ok=False)
         self.assertEqual(done.returncode, 1, f"{args} was not refused\n{done.stdout}{done.stderr}")
         self.assertIn(because, done.stderr)
