@@ -1,7 +1,7 @@
 ---
 name: factory
-description: Run the software factory on a request or Jira ticket, from requirements to verified code left uncommitted for review.
-argument-hint: "[Jira key or what to build] | setup | approve | resume | status | abort"
+description: Run the software factory on a request or Jira ticket, from requirements to verified code. Can also only investigate, or commit and push the result.
+argument-hint: "[--read-only | --commit | --push] [Jira key or what to build] | setup | approve | resume | status | abort"
 disable-model-invocation: true
 ---
 
@@ -14,6 +14,17 @@ You are the conductor. You collect the requirements, launch the agents, and pass
 `python3 .factory/factory.py next` always prints the one thing to do next. After every step, run it and do what it says, until it tells you to finish. This also holds after context is compacted: when unsure, run `next`.
 
 If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "${CLAUDE_SESSION_ID}"` and carry on. If it is `approve`, a hook has recorded the user's approval of the design: run `resume` as above and carry on. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
+
+## Modes
+
+| The user typed | The run |
+|---|---|
+| `/factory --read-only ...` | investigates and reports; nothing in the repo may change |
+| `/factory ...` | leaves verified changes uncommitted |
+| `/factory --commit ...` | `finish` commits them to a new branch |
+| `/factory --push ...` | `finish` also pushes that branch |
+
+A hook records the option as the user typed it, and `start` applies it. If the user asks in plain words for a read-only run, add `--mode read-only` to `start`. You can't raise the mode: if they ask in plain words for a commit or push, tell them to type the option. The options are not part of the work, so leave them out of the requirements.
 
 ## Setup
 
@@ -40,7 +51,7 @@ Then start the run:
 
 `python3 .factory/factory.py start "<short title>" --session "${CLAUDE_SESSION_ID}"`
 
-If it reports uncommitted changes, ask the user whether to go on; use `--allow-dirty` only if they say yes. If it reports no checks, do the Setup section first.
+If it reports uncommitted changes, ask the user whether to go on; use `--allow-dirty` only if they say yes. With `--commit` or `--push` the tree must be clean: ask them to commit or stash first, or whether to go on with `--mode local`. If it reports no checks, do the Setup section first.
 
 Write `requirements.md` in the run folder it prints:
 
@@ -53,6 +64,8 @@ Write `requirements.md` in the run folder it prints:
 ## Out of scope
 ## Assumptions
 ```
+
+In a read-only run, write each question the report has to answer as a criterion. After the baseline checks `next` goes straight to the verifier, whose report is the result: there is no design, code or repair.
 
 Then run the baseline checks. If any fail before work starts, tell the user which and why, and let them choose: fix the setup first, or go on with `--accept-failing`.
 
@@ -80,7 +93,7 @@ Run `next`, do it, repeat. When launching an agent, give it the run folder path 
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
 - Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.
 
-Hooks block commits, pushes, publishing, and connector writes during a run. If something is blocked, that is the design: don't look for a way around it.
+Hooks block commits, pushes, publishing, and connector writes during a run; only `finish` commits or pushes, and only if the user chose that. If something is blocked, that is the design: don't look for a way around it.
 
 Pause with `needs-input "<question>"` only when no reasonable assumption exists and a wrong guess would waste the run.
 
@@ -90,6 +103,7 @@ Pause with `needs-input "<question>"` only when no reasonable assumption exists 
 - what was built, and whether it passed; for a stopped run, what still fails
 - assumptions you made, and anything the verifier could not check
 - rules added to `CLAUDE.md`
-- that the changes are uncommitted in the working tree, for them to review, commit and push (`python3 .factory/factory.py diff` shows them all)
+- where the changes are, as the report says: uncommitted in the working tree (`python3 .factory/factory.py diff` shows them all), or on which branch, and whether it was pushed. If a commit or push failed, say why; don't retry it yourself
+- after a read-only run: the answers, from `verifier/report.md`
 
-Never commit, push or open a pull request, even after the run ends, unless the user then asks for it.
+Never commit, push or open a pull request yourself, even after the run ends, unless the user then asks for it.

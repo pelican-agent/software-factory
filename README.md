@@ -1,6 +1,6 @@
 # Software factory for Claude Code
 
-Give it a request or a Jira ticket. It asks its questions, shows you the design to approve, then codes, verifies and grades on its own, and leaves the result **uncommitted** in your working tree for you to review.
+Give it a request or a Jira ticket. It asks its questions, shows you the design to approve, then codes, verifies and grades on its own, and leaves the result **uncommitted** in your working tree for you to review. It can also only investigate, or commit and push, if you say so.
 
 Attach it to any project with one command. Python standard library only.
 
@@ -24,6 +24,17 @@ Open that repo in Claude Code:
 /factory status | resume | abort
 ```
 
+### Modes
+
+| Type | Result |
+|---|---|
+| `/factory --read-only why is export slow` | Investigates, runs the checks and reports. The run fails if the code changed. |
+| `/factory add a --json flag` | Verified changes, left uncommitted. The default. |
+| `/factory --commit add a --json flag` | Verified changes, committed to a new `factory/...` branch |
+| `/factory --push add a --json flag` | The same, and pushes that branch |
+
+Options go before the request. Type them each time; there is no setting to always push. `--commit` and `--push` need a clean working tree. Your own git hooks and signing apply. It never force-pushes, never pushes to an existing branch, and doesn't open pull requests, but prints the command.
+
 ## How it works
 
 | Stage | Who | What |
@@ -44,7 +55,7 @@ A failed verdict opens a repair round, three at most. Then it stops and tells yo
 
 A small engine (`.factory/factory.py`) and Claude Code hooks hold the line, so these don't depend on an agent's word:
 
-- No commits, pushes, publishing, deploys or connector writes during a run.
+- No agent can commit, push, publish, deploy or write through a connector. Only the engine commits, after every gate has passed, and only if you typed `--commit` or `--push`.
 - No plan, evals or code before you approve the design. A change to the design needs your approval again.
 - Workers can't edit files their task doesn't own.
 - Evals, criteria and checks are frozen before coding, and evals must fail first.

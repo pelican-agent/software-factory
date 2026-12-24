@@ -73,7 +73,7 @@ if "<!-- factory:rules:start -->" not in text:
     line = f"Read {docs[0]} before changing code.\n\n" if docs and not md.exists() else ""
     text = text.rstrip() + "\n\n" + line + """## Engineering rules
 
-- Always run the verifier before committing. During a factory run only the user commits.
+- Always run the verifier before committing. During a factory run no agent commits; the engine does, only if the user chose it.
 - Never skip an eval, edge cases least of all, and never weaken a test or eval to make it pass.
 
 ### Learned from past factory runs

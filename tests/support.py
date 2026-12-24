@@ -86,6 +86,15 @@ class FactoryTest(unittest.TestCase):
     def run_file(self, rel, content):
         return self.write(str((self.run_dir / rel).relative_to(self.repo)), content)
 
+    def type_command(self, text, session=SESSION):
+        return self.hook("command", session=session, command_name="factory", command_args=text).stdout
+
+    def finish(self):
+        self.verify()
+        self.judge()
+        self.learn()
+        return self.factory("finish")
+
     def start(self, *options):
         out = self.factory("start", "Change app", "--session", SESSION, *options)
         self.run_file("requirements.md", "# Change app\n- AC1: app says new\n- AC2: other is untouched\n")
