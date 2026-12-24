@@ -15,12 +15,13 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
+
+import flows
+from flows import FlowProblem, stop_group
 
 ROOT = Path(__file__).resolve().parents[1]
 FDIR = ROOT / ".factory"
@@ -31,6 +32,10 @@ PROFILE = FDIR / "profile.json"
 CLAUDE_MD = ROOT / "CLAUDE.md"
 RULES_START = "<!-- factory:rules:start -->"
 RULES_END = "<!-- factory:rules:end -->"
+FLOWS = FDIR / "flows"
+LOCAL = FDIR / "local.json"  # hosts and users on this machine; ignored by git
+FLOWS_START = "<!-- factory:flows:start -->"
+FLOWS_END = "<!-- factory:flows:end -->"
 # How far a run may go, from least to most.
 MODES = ("read-only", "local", "commit", "push")
 MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes stay uncommitted",
@@ -311,7 +316,26 @@ class Run:
         if self.s.get("requirements_hash") not in (None, digest(self.dir / "requirements.md")):
             raise Refused("requirements.md changed after the plan was accepted. Restore it. If the user wants "
                           "something different, abort and start a run for that.")
+        requested = self.s.get("flows")
+        if requested and requested["names"] and requested["hash"] != flows_digest(requested["names"]):
+            raise Refused("a requested flow or .factory/local.json changed during the run. Restore it, or tell the user.")
         self.check_evals_frozen()
+
+    def flow_results(self):
+        """Results of the requested flows, only if they ran on the code as it is right now."""
+        done = self.s["flows"]["done"]
+        return done["results"] if done and done["fingerprint"] == fingerprint() else None
+
+    def check_flows(self):
+        """In a read-only run a failing flow is a finding to report, so it only has to have run."""
+        if not self.s["flows"]["names"]:
+            return
+        results = self.flow_results()
+        if results is None:
+            raise Refused("the user asked for personalised tests. Run `factory.py run-flows` on the current code first")
+        failed = [result["name"] for result in results if not result["pass"]]
+        if failed and self.mode != "read-only":
+            raise Refused("PASS refused, these personalised tests fail: " + ", ".join(failed))
 
     def check_evals_frozen(self):
         if self.s.get("evals_hash") and self.evals_hash() != self.s["evals_hash"]:
@@ -325,24 +349,6 @@ def profile():
         raise Refused(".factory/profile.json has no checks. Run `factory.py init`, then fill in the "
                       "commands that build, lint and test this repo.")
     return p
-
-
-def stop_group(process):
-    """End a command and everything it left running, such as a server started in the background."""
-    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 2)):
-        try:
-            os.killpg(process.pid, sig)
-        except (ProcessLookupError, PermissionError):  # macOS reports a group of zombies as not permitted
-            break
-        deadline = time.monotonic() + grace
-        while time.monotonic() < deadline:
-            process.poll()
-            try:
-                os.killpg(process.pid, 0)
-            except (ProcessLookupError, PermissionError):
-                break
-            time.sleep(0.05)
-    process.wait()
 
 
 def run_cmd(cmd, timeout, log):
@@ -517,25 +523,34 @@ def parse_request(text):
     Options count only in front, or behind a lone ticket key or link, so that a request *about* a
     `--push` flag is never taken for permission to push. Raises Refused for unclear options.
     """
-    words, modes, request = text.split(), [], {"mode": "local"}
+    words, modes, flow_names, logs = text.split(), set(), [], False
 
-    def take_options(words):
+    def take_options():
+        nonlocal logs
         while words and words[0].startswith("--"):
-            option = words.pop(0)
-            if option[2:] not in MODES:
-                raise Refused(f"unknown option {option}. Options go before the request: --read-only, --commit, --push.")
-            modes.append(option[2:])
-        return words
+            option, _, value = words.pop(0)[2:].partition("=")
+            if option in MODES:
+                modes.add(option)
+            elif option == "logs":
+                logs = True
+            elif option == "flows":
+                value = value or (words.pop(0) if words and not words[0].startswith("--") else "")
+                if not value:
+                    raise Refused("--flows needs names, such as `--flows create-order,refund`, or `--flows all`.")
+                flow_names.extend(name for name in value.split(",") if name)
+            else:
+                raise Refused(f"unknown option --{option}. Options go before the request: --read-only, --commit, --push, "
+                              "--flows <names>, --logs.")
 
-    words = take_options(words)
+    take_options()
     if len(words) > 1 and TICKET.fullmatch(words[0]) and words[1].startswith("--"):
-        words = words[:1] + take_options(words[1:])
-    if len(set(modes)) > 1:
+        ticket = words.pop(0)
+        take_options()
+        words.insert(0, ticket)
+    if len(modes) > 1:
         raise Refused("choose one of --read-only, --commit and --push.")
-    if modes:
-        request["mode"] = modes[0]
-    request["ignored"] = [word for word in words if word.startswith("--") and word[2:] in MODES]
-    return request
+    return {"mode": modes.pop() if modes else "local", "flows": flow_names, "logs": logs,
+            "ignored": [word for word in words if word.startswith("--") and word[2:] in (*MODES, "flows", "logs")]}
 
 
 def request_file(session):
@@ -565,6 +580,134 @@ def push_remote():
                   + ", ".join(names) + ".") + " Tell the user, or start with `--mode local`.")
 
 
+# ---------------------------------------------------------------- personalised tests
+
+def flows_digest(names):
+    return digest(LOCAL, *(FLOWS / f"{name}.json" for name in names))
+
+
+def available_flows():
+    return sorted(path.stem for path in FLOWS.glob("*.json"))
+
+
+def choose_flows(names, mode):
+    """The requested flows, checked so that a run doesn't discover hours later that one can't work."""
+    if not names:
+        return []
+    known, databases = flows.load_flows(FLOWS), flows.load_databases(LOCAL)
+    names = sorted(known) if "all" in names else list(dict.fromkeys(names))
+    unknown = [name for name in names if name not in known]
+    if unknown or not names:
+        raise Refused(f"no flow called {', '.join(unknown) or 'anything'}. Available: {', '.join(known) or 'none; `/factory setup` adds them'}")
+    for name in names:
+        if mode == "read-only" and known[name]["writes"]:
+            raise Refused(f"flow {name} changes data, so it can't be part of a read-only run. Ask the user whether to leave it out.")
+        for step in known[name]["steps"]:
+            if "db" in step:
+                flows.database_for(step["db"], databases)
+    return names
+
+
+def flow_section():
+    """The part of CLAUDE.md that remembers the flows. It names databases by label only, since the file is shared."""
+    lines = []
+    for name, flow in flows.load_flows(FLOWS).items():
+        databases = sorted({step["db"] for step in flow["steps"] if "db" in step})
+        facts = ([f"database: {', '.join(databases)}"] if databases else []) + ["writes data" if flow["writes"] else "reads only"]
+        lines += [f"- `{name}`: {flow['description']} ({'; '.join(facts)})", f"  Run: `python3 .factory/factory.py flow run {name}`"]
+    if not lines:
+        return ""
+    return "\n".join([FLOWS_START, "### Personalised tests", "",
+                      "Run these only when the user asks. Never run them on your own. Defined in `.factory/flows/`; "
+                      "`/factory setup` adds or changes them.", "", *lines, FLOWS_END])
+
+
+def sync_flow_section():
+    """Make CLAUDE.md match the flow files. Returns whether it changed."""
+    old = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else ""
+    if (old.count(FLOWS_START), old.count(FLOWS_END)) not in ((0, 0), (1, 1)) or old.find(FLOWS_START) > old.find(FLOWS_END):
+        raise Refused(f"CLAUDE.md must hold {FLOWS_START} and {FLOWS_END} once each, in that order, or not at all")
+    section = flow_section()
+    if FLOWS_START in old:
+        before, _, rest = old.partition(FLOWS_START)
+        after = rest.partition(FLOWS_END)[2]
+        new = before + section + after if section else before.rstrip() + "\n" + after.lstrip("\n")
+    else:
+        new = old.rstrip() + "\n\n" + section + "\n" if section else old
+    if new != old:
+        CLAUDE_MD.write_text(new, encoding="utf-8")
+    return new != old
+
+
+def cmd_flow(a):
+    """Outside a run: look after the flows, or run some because the user asked."""
+    if a.action in ("run", "sync") and active_id():
+        raise Refused("a factory run is active. Its requested flows run with `run-flows`, and flows can't change during it.")
+    if a.action == "databases":
+        for host, port, database, user in flows.known_databases():
+            print(f"host={host} port={port} database={database} user={user}")
+        if flows.password_file_problem():
+            print("warning: " + flows.password_file_problem())
+        return
+    known = flows.load_flows(FLOWS)
+    if a.action == "sync":
+        flows.load_databases(LOCAL)
+        changed = sync_flow_section()
+        print(f"{len(known)} flows are valid; CLAUDE.md " + ("updated" if changed else "already up to date"))
+    elif a.action == "list":
+        for name, flow in known.items():
+            print(f"{name}: {flow['description']}")
+        if not known:
+            print("no flows yet; `/factory setup` adds them")
+    else:
+        if not a.names:
+            raise Refused("name the flows to run, or `all`")
+        results = run_flows(choose_flows(a.names, "local"), RUNS / "flow-logs")
+        if not all(result["pass"] for result in results):
+            sys.exit(1)
+
+
+def run_flows(names, log_folder):
+    known, databases = flows.load_flows(FLOWS), flows.load_databases(LOCAL)
+    results = [flows.run_flow(known[name], databases, ROOT, log_folder) for name in names]
+    for result in results:
+        if not result["tests_this_code"]:
+            print(f"note: {result['name']} called a service that was already running at {result['base_url']}, "
+                  "which may not be this code")
+    return results
+
+
+def cmd_run_flows(a):
+    r = Run()
+    r.check_frozen()
+    if not r.s["flows"]["names"]:
+        raise Refused("the user did not ask for personalised tests in this run, so none may run")
+    before = fingerprint()
+    results = run_flows(r.s["flows"]["names"], r.dir / "logs")
+    if fingerprint() != before:
+        raise Refused("running the flows changed source files, so their result doesn't count. Report it.")
+    r.s["flows"]["done"] = {"fingerprint": before, "at": now(), "results": results}
+    r.save()
+    r.log("flows", failed=[result["name"] for result in results if not result["pass"]])
+    print(f"Code: {before}")
+
+
+def flow_report(r):
+    """Say plainly what the personalised tests do and don't prove, also when they weren't asked for."""
+    asked = r.s.get("flows") or {"names": [], "done": None}
+    if not asked["names"]:
+        available = available_flows()
+        return ["", "## Personalised tests", "", f"Available, not requested: {', '.join(available)}"] if available else []
+    results = {result["name"]: result for result in (asked["done"] or {}).get("results", [])}
+    lines = ["", "## Personalised tests", ""]
+    for name in asked["names"]:
+        result = results.get(name)
+        lines.append(f"- {name}: " + ("not run" if not result else "pass" if result["pass"] else f"FAIL, {result['problem']}"))
+        if result and not result["tests_this_code"]:
+            lines.append(f"  - Ran against the service already running at {result['base_url']}. It does not prove this change works.")
+    return lines
+
+
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
@@ -575,6 +718,12 @@ def cmd_start(a):
     if ships and not has_git():
         raise Refused(f"--{mode} needs a git repository. Tell the user, or start with `--mode local`.")
     remote = push_remote() if mode == "push" else None
+    flow_names = choose_flows([*request.get("flows", []), *a.flows.split(",")] if a.flows else request.get("flows", []), mode)
+    if mode != "read-only":
+        try:
+            sync_flow_section()
+        except FlowProblem as e:  # a broken flow nobody asked for must not stop the work
+            print(f"note: CLAUDE.md was not updated. {e}")
     if not has_git():
         take_snapshot()
     base = refs_state()
@@ -597,6 +746,7 @@ def cmd_start(a):
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
+        "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
         "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
     write_atomic(d / "session", a.session or "")
@@ -604,6 +754,8 @@ def cmd_start(a):
     request_file(a.session).unlink(missing_ok=True)
     Run().log("start", title=a.title, mode=mode)
     print(f"run {rid} started. Mode {mode}: {MODE_MEANS[mode]}. Files go in .factory/runs/{rid}/")
+    if flow_names:
+        print(f"Personalised tests in this run: {', '.join(flow_names)}")
     print(next_step(Run()))
 
 
@@ -973,6 +1125,7 @@ def cmd_record(a):
             raise Refused("a read-only run ends with `record verifier PASS` once the report answers every criterion, "
                           "or says why one can't be answered.")
         r.check_unchanged()
+        r.check_flows()
     elif a.verdict == "PASS":
         r.check_design_approved()
         if a.who == "verifier":
@@ -984,6 +1137,7 @@ def cmd_record(a):
                 raise Refused("run `factory.py checks` on the current code first")
             if broken_checks(r):
                 raise Refused("PASS refused, these checks fail: " + ", ".join(broken_checks(r)))
+            r.check_flows()
         else:
             judge_gate(r, fp)
     text = (rep / "report.md").read_text()
@@ -1009,6 +1163,7 @@ def judge_gate(r, fp):
     v = r.record("verifier")
     if not v or v["verdict"] != "PASS":
         raise Refused("the verifier has not passed the current code")
+    r.check_flows()
     ev = r.s["evals"]
     if not ev or ev["fingerprint"] != fp:
         raise Refused("run `factory.py run-evals` on the current code first")
@@ -1113,6 +1268,7 @@ def report(r, headline):
     was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
     if was:
         L += ["", "Already failing before the run: " + ", ".join(was)]
+    L += flow_report(r)
     if r.mode == "read-only":
         return L + ["", "## Findings", "", f"In {r.rel}/verifier/report.md"]
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
@@ -1279,9 +1435,10 @@ def next_step(r):
         return head + f"collect the requirements and write {d}/requirements.md with criteria as `- AC1: ...`"
     if not s["baseline_checks"]:
         return head + "run `python3 .factory/factory.py checks --baseline`"
+    flows_due = f"; it also runs the personalised tests the user asked for: {', '.join(s['flows']['names'])}" if s["flows"]["names"] else ""
     if r.mode == "read-only":
         if not r.record("verifier"):
-            return head + "launch factory-verifier for a read-only run"
+            return head + "launch factory-verifier for a read-only run" + flows_due
         return head + "run `python3 .factory/factory.py finish` and give the user the findings"
     if design_step(r):
         return head + design_step(r)
@@ -1299,7 +1456,7 @@ def next_step(r):
     for who in ("verifier", "judge"):
         rec = r.record(who)
         if not rec:
-            return head + f"launch factory-{who}"
+            return head + f"launch factory-{who}" + (flows_due if who == "verifier" else "")
         if rec["verdict"] == "FAIL":
             if not spent:
                 return head + "run `python3 .factory/factory.py rework`"
@@ -1347,7 +1504,7 @@ READ_VERBS = {"get", "list", "search", "fetch", "lookup", "read", "query", "find
 VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", "linear", "notion", "atlassian", "sentry"}
 STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
           "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
-          "record judge": "factory-judge", "record memory": "factory-memory"}
+          "run-flows": "factory-verifier", "record judge": "factory-judge", "record memory": "factory-memory"}
 CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
 
 
@@ -1428,9 +1585,10 @@ def judge_call(data, r):
         if SHIP.search(cmd):
             return "publishing, releasing and deploying are off during a factory run; the user does those."
         if CREDENTIAL_FILES.search(cmd):
-            return "stored database credentials are off limits. Database clients read them without showing them."
+            return "stored database credentials are off limits. `run-flows` uses them without showing them."
         if DATABASE_CLIENT.search(cmd):
-            return "agents don't connect to databases directly during a factory run. Use the repo's own tests."
+            return ("agents don't connect to databases directly during a factory run. Use the repo's own tests, or "
+                    "`run-flows` if the user asked for personalised tests.")
         for m in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", cmd):
             key = m.group(1) if m.group(1) != "record" else f"record {m.group(2)}"
             if key in STAGES and who != STAGES[key]:
@@ -1441,7 +1599,7 @@ def judge_call(data, r):
                 return "workers don't see or run the evals; work from the task and the acceptance criteria."
         if who == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", cmd):
             return "workers don't see the evals; work from the task and the acceptance criteria."
-        if (re.search(r"\.factory/(?:factory\.py|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
+        if (re.search(r"\.factory/(?:factory\.py|flows|local\.json|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
                 and re.search(r"(?:^|[^<>=0-9-])>{1,2}\s*\S*(?:\.factory|\.claude|state\.json)|\btee\b|\bsed\s+-i|\b(?:rm|mv|cp|truncate|chmod)\s", cmd)):
             return "the factory's own files can't be changed during a run."
         return None
@@ -1526,6 +1684,8 @@ def hook_user_command(data, r):
     request = parse_request(text)
     save(request_file(data.get("session_id")), {**request, "at": now()})
     note = f"The user chose mode `{request['mode']}`: {MODE_MEANS[request['mode']]}. `start` applies it."
+    if request["flows"]:
+        note += f" Personalised tests asked for: {', '.join(request['flows'])}."
     if request["ignored"]:
         note += (f" {', '.join(request['ignored'])} appears inside the request, so it was read as part of the work. "
                  "If the user may have meant it as an option, tell them options go before the request.")
@@ -1610,7 +1770,8 @@ def main():
     add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
-        (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}))
+        (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
+        (["--flows"], {"default": "", "help": "personalised tests the user asked for: names with commas, or all"}))
     add("next", cmd_next, "print the next step")
     add("status", cmd_status, "show the run and its tasks")
     add("checks", cmd_checks, "run the repo's own checks", (["--baseline"], {"action": "store_true"}),
@@ -1629,6 +1790,9 @@ def main():
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
+    add("flow", cmd_flow, "personalised tests, outside a run", (["action"], {"choices": ["list", "sync", "databases", "run"]}),
+        (["names"], {"nargs": "*"}))
+    add("run-flows", cmd_run_flows, "run the personalised tests the user asked for in this run")
     add("finish", cmd_finish, "final gate and report")
     add("abort", cmd_abort, "stop the run, leave the code", reason,
         (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
@@ -1638,7 +1802,7 @@ def main():
         p.error(f"record {a.who} needs PASS or FAIL")
     try:
         a.fn(a)
-    except Refused as e:
+    except (Refused, FlowProblem) as e:
         # In the pre hook, exit 2 blocks the call, so a broken run fails closed.
         print(f"factory: {e}", file=sys.stderr)
         sys.exit(1 if a.cmd != "hook" else 2 if a.event == "pre" else 0)

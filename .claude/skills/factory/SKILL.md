@@ -26,9 +26,11 @@ If the request is `setup`, do only the Setup section below. If it is `status`, r
 
 A hook records the option as the user typed it, and `start` applies it. If the user asks in plain words for a read-only run, add `--mode read-only` to `start`. You can't raise the mode: if they ask in plain words for a commit or push, tell them to type the option. The options are not part of the work, so leave them out of the requirements.
 
+**Personalised tests** run only when the user asks: `--flows create-order` or `--flows all`, or plain words such as "and test the order flow", for which you add `--flows <names>` to `start`. If they didn't ask, don't suggest or run them; the report says they exist. If a name is unclear, `python3 .factory/factory.py flow list` shows them.
+
 ## Setup
 
-Fit the factory to this repo. Change nothing except `.factory/profile.json`.
+Fit the factory to this repo. Change nothing except `.factory/profile.json` and, if the user wants personalised tests, the files named under them.
 
 1. Read the README, contributing docs, CI config, build files and test layout.
 2. Correct `.factory/profile.json`:
@@ -38,6 +40,23 @@ Fit the factory to this repo. Change nothing except `.factory/profile.json`.
    - `notes`: short facts an outsider would get wrong: tool versions, services tests need, how to run the program end to end safely, places not to touch.
 3. Run each check once. Where one fails, find out whether the command, the environment or the code is at fault.
 4. Run `.factory/attach.sh .` so the new checks are pre-approved, then show the user the checks, their results and the notes.
+5. Ask once whether they want personalised tests: their own API flows, run against the real service and checked in the database. If not, create nothing for them. If `.factory/flows/` already has some, ask whether to add or change any.
+
+### Personalised tests
+
+Only when the user wants them. The code tells you routes and tables; the user tells you which flows matter and what proves them right.
+
+1. Ask, in one batch: which flows, step by step; how the service starts here and which path shows it is up, or the URL of a dev or staging one; which environment variable holds the API token, if any (its name, never its value); which rows prove each flow worked, and in which database.
+2. For databases, run `python3 .factory/factory.py flow databases`. It lists host, port, database and user from `~/.pgpass` without the passwords. Never open that file yourself. If the entry is missing, tell the user which line to add; they type the password, not you. Ask which entry to use and whether it is `dev`, `staging` or `prod`, and write `.factory/local.json`:
+
+   ```json
+   {"databases": {"orders-dev": {"host": "...", "port": 5432, "database": "orders", "user": "...", "environment": "dev"}}}
+   ```
+
+   Suggest a user with read-only rights. Flows refuse `prod`.
+3. Write each flow to `.factory/flows/<name>.json`. The format is in `.factory/README.md`. Leave hosts and users of databases out of it: the file is meant to be committed.
+4. Show the user each flow and ask whether it is right. Say plainly which ones change data, and where.
+5. Run `python3 .factory/factory.py flow sync`. It checks the files and lists the flows in `CLAUDE.md`, so later sessions know them. Then offer to run them once with `flow run all`; run them only on a yes.
 
 ## 1. Requirements
 

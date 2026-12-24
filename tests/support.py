@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
 """A throwaway repo with the factory attached, and helpers that play the agents' part in a run."""
+import atexit
 import json
 import os
 import shutil
@@ -16,12 +17,23 @@ SESSION = "session-under-test"
 
 
 class FactoryTest(unittest.TestCase):
+    template = None  # an attached repo, prepared once and copied for each test
+
     def setUp(self):
         self.temp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
         self.repo = self.temp / "repo"
         self.env = {**os.environ, "HOME": str(self.temp / "home"), "GIT_CONFIG_GLOBAL": os.devnull}
         (self.temp / "home").mkdir()
+        if not FactoryTest.template:
+            self.prepare_repo()
+            FactoryTest.template = Path(tempfile.mkdtemp()) / "repo"
+            atexit.register(shutil.rmtree, FactoryTest.template.parent, ignore_errors=True)
+            shutil.copytree(self.repo, FactoryTest.template, symlinks=True)
+        else:
+            shutil.copytree(FactoryTest.template, self.repo, symlinks=True)
+
+    def prepare_repo(self):
         self.write("src/app.txt", "old\n")
         self.write("src/other.txt", "other\n")
         self.git("init", "-q", "-b", "main")

@@ -5,6 +5,7 @@ In a Claude Code session on this folder:
     /factory setup                 once per repo: fit the checks and notes to it
     /factory PROJ-123
     /factory --read-only | --commit | --push <request>     default: leave changes uncommitted
+    /factory --flows create-order <request>                also run these personalised tests
     /factory add a --json flag to the export command
     /factory approve               approve the design by typing instead of clicking
     /factory status | resume | abort
@@ -33,3 +34,49 @@ A failed verdict opens a repair round, three at most. After that the run stops a
 - **Worktrees:** a new worktree has these files only if you commit them.
 - **Damaged run:** `python3 .factory/factory.py abort --force --reason "..."` closes it and leaves the code alone.
 - **Remove it:** delete `.factory`, `.claude/agents/factory-*`, `.claude/skills/factory`, and the hook entries that call `.factory/factory.py` in `.claude/settings.json`.
+
+## Personalised tests
+
+One file per flow in `.factory/flows/`, meant to be committed:
+
+```json
+{
+  "name": "create-order",
+  "description": "POST /orders, then check the new row",
+  "writes": true,
+  "start": "npm run dev",
+  "ready": "/health",
+  "base_url": "http://localhost:3000",
+  "headers": {"Authorization": "Bearer ${ORDERS_TOKEN}"},
+  "steps": [
+    {"http": "POST /orders", "body": {"sku": "A1"}, "expect": 201,
+     "expect_body": {"$.status": "NEW"}, "save": {"id": "$.id"}},
+    {"db": "orders-dev", "sql": "select status from orders where id = :id::int",
+     "expect": [["NEW"]], "retry_seconds": 10}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `writes` | Whether running it changes data. A read-only run accepts only flows where this is `false`. |
+| `start`, `ready` | The command that runs the service from this code, and a path that answers once it is up (`ready_seconds`, default 60). The engine stops it afterwards. |
+| `base_url` | Without `start`, a service that is already running. That doesn't prove your change works, and the report says so. A host other than this machine needs `"environment": "dev"` or `"staging"`. |
+| `${NAME}` | An environment variable, in headers and bodies. Its value is hidden in output. |
+| `save`, `{id}`, `:id` | Keep a value from the response; use it as `{id}` in later calls and `:id` in SQL. Cast it if the column isn't text. |
+| `expect` | The status code of a call, or all rows of a query, in order. `null`, numbers and `true` work. |
+| `retry_seconds` | Ask again until the rows match, for services that write after they answer. |
+| `request_id_header` | Each run sends a unique id in `X-Request-Id`, or in the header you name here. |
+
+Databases are named here and described in `.factory/local.json`, which git ignores, so each developer has their own:
+
+```json
+{"databases": {"orders-dev": {"host": "db.dev.example.com", "port": 5432, "database": "orders", "user": "reader", "environment": "dev"}}}
+```
+
+The password comes from the matching line in `~/.pgpass`, which must be `chmod 600`. Queries run in a read-only transaction; a database user with read-only rights is still the safer choice.
+
+    python3 .factory/factory.py flow list | databases | sync
+    python3 .factory/factory.py flow run create-order
+
+`sync` checks the files and updates the list in `CLAUDE.md`. Run it after editing a flow.

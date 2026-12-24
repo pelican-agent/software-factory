@@ -33,6 +33,8 @@ Open that repo in Claude Code:
 | `/factory --commit add a --json flag` | Verified changes, committed to a new `factory/...` branch |
 | `/factory --push add a --json flag` | The same, and pushes that branch |
 
+Add `--flows create-order` or `--flows all` to also run your [personalised tests](#personalised-tests).
+
 Options go before the request. Type them each time; there is no setting to always push. `--commit` and `--push` need a clean working tree. Your own git hooks and signing apply. It never force-pushes, never pushes to an existing branch, and doesn't open pull requests, but prints the command.
 
 ## How it works
@@ -51,6 +53,17 @@ Options go before the request. Type them each time; there is no setting to alway
 
 A failed verdict opens a repair round, three at most. Then it stops and tells you what still fails.
 
+## Personalised tests
+
+`/factory setup` can turn your own API flows into tests: call the service, then check the rows in the database.
+
+- **They run only when you ask,** with `--flows`, in plain words, or outside a run with `python3 .factory/factory.py flow run create-order`. `CLAUDE.md` lists them, so any later session knows they exist.
+- **The engine runs them,** not an agent. Once asked for, they must pass on the final code before the run can finish.
+- **Passwords stay in `~/.pgpass`.** `psql` reads them; the factory never shows or stores them. Hosts and users stay in `.factory/local.json`, which git ignores. API tokens are named by environment variable.
+- **Database access is read-only,** one query at a time. Databases and services marked as production are refused. The API calls themselves can write, so point them at dev or staging.
+
+You need `psql`; other databases aren't supported yet. The format is in [.factory/README.md](.factory/README.md#personalised-tests).
+
 ## What is enforced by code
 
 A small engine (`.factory/factory.py`) and Claude Code hooks hold the line, so these don't depend on an agent's word:
@@ -61,6 +74,7 @@ A small engine (`.factory/factory.py`) and Claude Code hooks hold the line, so t
 - Evals, criteria and checks are frozen before coding, and evals must fail first.
 - A PASS is refused while a check or eval fails or a changed file belongs to no task, and counts only for the exact code it was given on.
 - Checks that already fail stop the run until you decide.
+- Personalised tests you didn't ask for can't run during a run.
 
 **This is a guardrail, not a sandbox.** Shell commands are matched by pattern, so an unusual one can get through. Don't run it where the shell can reach production credentials.
 

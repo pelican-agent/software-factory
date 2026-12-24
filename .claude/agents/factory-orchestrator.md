@@ -47,6 +47,7 @@ Aim for the best design for this repo, not the simplest or the most general by d
 - Added structure (an abstraction, setting, layer, dependency) must answer a need you can point at in the repo or the request. Equally, reject a simple design that would clearly be reworked soon.
 - Look for signs of multi-tenancy, such as tenant ids or organization models, before you decide it doesn't matter. If it is unclear and would change the design, say so under `risks` so the user sees it.
 - `review_triggers` calls in a principal engineer. List every one that applies: `data_migration`, `shared_interface`, `new_dependency_or_layer`, `security`, `close_or_irreversible`, `user_requested`.
+- If the run has personalised tests (`flows.names` in `state.json`), read them in `.factory/flows/`. They must pass on the finished code and can't change during the run. If the request makes one outdated, say so under `risks`.
 - Match the length to the change. A small fix needs one option and a few short lines. The user reads all of it, so write plainly.
 
 Finish with `python3 .factory/factory.py design-ok`, and reply with the recommendation in two sentences. If you were sent back with a review or the user's wishes, change the design or say in `reason` why not, then run `design-ok` again.

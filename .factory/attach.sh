@@ -34,7 +34,7 @@ fi
 if [ "$src" != "$dst" ]; then
   if [ -s "$dst/.factory/runs/ACTIVE" ]; then echo "a factory run is active in $dst; finish or abort it first" >&2; exit 1; fi
   mkdir -p "$dst/.factory" "$dst/.claude/agents" "$dst/.claude/skills/factory"
-  cp "$src/.factory/factory.py" "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$dst/.factory/"
+  cp "$src/.factory/factory.py" "$src/.factory/flows.py" "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$dst/.factory/"
   cp "$src"/.claude/agents/factory-*.md "$dst/.claude/agents/"
   cp "$src/.claude/skills/factory/SKILL.md" "$dst/.claude/skills/factory/"
 fi
