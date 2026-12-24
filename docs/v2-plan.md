@@ -6,7 +6,9 @@ Status: **proposal**, nothing is built yet. Work happens on `feature/v2.0` and r
 
 The same factory, with the same guarantees, in Claude Code and Codex CLI, built so that a third tool is a small addition.
 
-**Not in 2.0:** other tools, mixing two tools in one run, Windows, a web interface, new factory features.
+It should also cost noticeably less per run, without weaker checks. See [Using fewer tokens](#using-fewer-tokens).
+
+**Not in 2.0:** other tools, mixing two tools in one run, Windows, a web interface, other new features.
 
 ## Is it too specific to Claude Code?
 
@@ -89,6 +91,56 @@ An action the adapter can't classify is refused for factory agents during a run.
 5. **Agents' prompts may trigger the user-prompt hook too.** Anything with an `agent_id` must never count as the user choosing a mode or approving.
 6. **Some tools bypass hooks,** such as hosted web search. The docs call hooks "a useful guardrail". Ours says the same, and the final checks don't depend on them.
 
+## Using fewer tokens
+
+### Where they go today
+
+Measured on the first real run: a small change, seven agents, no repairs. Cost is estimated with the usual price ratios (input 1, cache write 1.25, cache read 0.1, output 5). It is one run, so treat the numbers as a direction.
+
+| Part | Share of cost |
+|---|---|
+| Your own session, conducting: 36 calls, each re-reading about 100,000 tokens | 43% |
+| Orchestrator, both visits | 19% |
+| Verifier | 12% |
+| Principal engineer (asked for in this run) | 8% |
+| Memory agent, which found nothing to learn | 7% |
+| Judge | 6% |
+| Worker, who wrote the code | 5% |
+
+All output together was 27% of the cost. Of the text written, 52% was designs, plans and reports, 40% code and commands, and only 7% chat.
+
+### What to do, biggest first
+
+| Change | Rough saving | Risk to quality |
+|---|---|---|
+| **Fewer conductor calls.** The engine does the steps that need no judgement in one go (for example `task-done` followed by the next `wave`), and prints less. | 10-12% | None: the same gates run |
+| **Skip the memory agent after a clean run.** The engine knows when nothing failed, was amended or was reported as a finding. | 7% on clean runs | Low |
+| **Shorter reports.** Verdict first, no recap, no table of things that passed; details only for findings. | about 5% | Medium: evidence must stay |
+| **Start runs in a new session,** not at the end of a long one. Advice in the docs. | Large when the session is long | None |
+| **Cheaper models for some agents.** | Unknown | High: test before changing any default |
+
+### Ponytail and caveman
+
+Both are prompt files for coding agents. The numbers they advertise are their own.
+
+| | [Ponytail] (MIT) | [Caveman] (Apache 2.0) |
+|---|---|---|
+| **What it does** | Makes the agent write the least code that fully works | Makes chat replies terse |
+| **Fits** | The worker, inside the approved design | The conductor's chat |
+| **Expected saving here** | Small directly, since the worker is 5% of the cost. Less code also means less to verify and judge. | About 2%. It tells the agent to write files such as reports in normal prose, and chat is 7% of the output. |
+| **Keep it away from** | The orchestrator. The design is chosen on trade-offs, not on least code. | The design page, approval questions, evidence and learned rules |
+
+**Recommendation:** support both as an option, and don't build either in.
+
+- **Opt in per agent** in `profile.json`, for example `"skills": {"worker": ["ponytail"]}`. The installer adds it to that agent's file. Setup mentions it only when the skill is already installed.
+- **Not a dependency.** The factory installs nothing today, and these skills change on their own schedule. An update could change how agents behave in the middle of a project. Caveman's larger tools (input compression, its own command line) are out of scope.
+- **Take the ideas that fit** into our own prompts, in our own words and with credit: answer first and no recap for reports; check every caller before a fix, and note the limit of a deliberate shortcut, for workers.
+
+**How we know it works:** the same three requests (small feature, bug fix, change across files), each run three times before and after each change. Keep a change only if the cost drops and the hidden evals, the verifier's findings and seeded bugs come out no worse. One change at a time.
+
+[Ponytail]: https://github.com/DietrichGebert/ponytail
+[Caveman]: https://github.com/JuliusBrussee/caveman
+
 ## Moving from 1.x
 
 - `attach.sh /path` updates a 1.x project and keeps its settings, runs, flows and learned rules. `/factory` and all its options stay the same.
@@ -106,11 +158,12 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 
 | # | Step | Done when |
 |---|---|---|
-| 0a | **Prove today's version.** One real run in Claude Code | The run finishes, and what it got wrong is fixed or filed |
+| 0a | **Prove today's version.** One real run in Claude Code | Done 2026-12-24: passed without repairs. It exposed the worktree bug (fixed) and wrong blocks (pull request open). |
 | 0b | **Prove Codex can work.** A small throwaway probe | The six points above, and agent identity in `PreToolUse`, are answered with recorded hook data. If identity is missing, stop and revisit option B. |
 | 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | All existing tests pass unchanged; no tool names left in `factory.py` and `guard.py`, checked by a test |
 | 2 | **One source for roles and the skill,** Claude files generated from it | The generated files give the same instructions as today's |
 | 3 | **Rules file setting and typed approval** | Tests cover both file layouts and both ways to approve |
+| 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | At least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |
 | 5 | **Installer and move from 1.x** | Updating a real 1.x project loses nothing; running it twice changes nothing |
 | 6 | **Trial and release** | A real run in each tool, in every mode; docs updated; `v2.0.0` tagged |
@@ -124,6 +177,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | Hook formats change between versions | Record the tested versions, keep sample data in the tests, refuse what can't be classified |
 | Agent identity is optional in the Codex schema and undocumented | Step 0b settles it before the adapter is built |
 | The prompts were tuned for Claude models | Judge by real runs in step 6; allow small per-tool additions, not copies |
+| Saving tokens makes the checks weaker | Change one thing at a time, compare on the same requests, and never shorten evidence |
 | The split breaks Claude Code users | Step 1 changes no behaviour and is merged first |
 
 ## After 2.0
