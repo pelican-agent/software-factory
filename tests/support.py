@@ -34,7 +34,7 @@ def for_plugin(value):
 def from_plugin(text):
     for engine in (PLUGIN_ENGINE, json.dumps(PLUGIN_ENGINE)[1:-1]):
         text = text.replace(engine, ENGINE)
-    return re.sub(r"\bfactory:(?=[a-z])", "factory-", text.replace("/factory:run", "/factory"))
+    return re.sub(r"\bfactory:(?=[a-z])", "factory-", text)
 
 
 class FactoryTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/worker.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: worker
-description: Software factory only. Staff engineer who implements one task from the run's plan. Launched by the /factory:run skill, several at a time.
+description: Software factory only. Staff engineer who implements one task from the run's plan. Launched by the /factory skill, several at a time.
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
 effort: high

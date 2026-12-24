@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/verifier.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: verifier
-description: Software factory only. Principal engineer who independently verifies finished work end to end and never edits it. Launched by the /factory:run skill after all workers finish.
+description: Software factory only. Principal engineer who independently verifies finished work end to end and never edits it. Launched by the /factory skill after all workers finish.
 tools: Read, Grep, Glob, Bash, Write
 model: opus
 effort: high

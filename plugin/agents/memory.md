@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/memory.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: memory
-description: Software factory only. Finds the root cause of mistakes made in a run and writes rules so they don't happen again. Launched by the /factory:run skill at the end of a run.
+description: Software factory only. Finds the root cause of mistakes made in a run and writes rules so they don't happen again. Launched by the /factory skill at the end of a run.
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 color: green
