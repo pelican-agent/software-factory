@@ -6,7 +6,7 @@ In short: be respectful, criticise ideas and not people, and help others feel we
 
 ## Report a problem
 
-Tell the maintainer, [@rrvrs](https://github.com/rrvrs), privately through the [private report form](https://github.com/rrvrs/software-factory/security/advisories/new). Start the title with "Conduct". Only the maintainer sees it, and your name won't be shared without your agreement.
+Tell the maintainer, [@rrvrs](https://github.com/rrvrs), privately through the [private report form](https://github.com/pelican-agent/software-factory/security/advisories/new). Start the title with "Conduct". Only the maintainer sees it, and your name won't be shared without your agreement.
 
 If your report is about the maintainer, or you would rather not contact them, use [GitHub's own reporting](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam).
 

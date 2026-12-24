@@ -2,7 +2,7 @@
 
 ## Report a problem privately
 
-Use [Report a vulnerability](https://github.com/rrvrs/software-factory/security/advisories/new). Only the maintainer sees it. Please don't open a public issue.
+Use [Report a vulnerability](https://github.com/pelican-agent/software-factory/security/advisories/new). Only the maintainer sees it. Please don't open a public issue.
 
 Include the version or commit, the steps or command, and what an agent or attacker could do with it. Leave out real credentials and customer data.
 

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Found a way around a guard, or a leaked secret? Please [report it privately](https://github.com/rrvrs/software-factory/security/advisories/new) instead.
+        Found a way around a guard, or a leaked secret? Please [report it privately](https://github.com/pelican-agent/software-factory/security/advisories/new) instead.
   - type: textarea
     id: what-happened
     attributes:

@@ -7,8 +7,8 @@
     "name": "Rahul Veer Singh",
     "url": "https://github.com/rrvrs"
   },
-  "homepage": "https://github.com/rrvrs/software-factory",
-  "repository": "https://github.com/rrvrs/software-factory",
+  "homepage": "https://github.com/pelican-agent/software-factory",
+  "repository": "https://github.com/pelican-agent/software-factory",
   "license": "Apache-2.0",
   "keywords": [
     "agents",
