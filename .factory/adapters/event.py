@@ -34,6 +34,8 @@ class Event(NamedTuple):  # not a dataclass: importing those adds 20 ms to every
     typed: str = ""  # user_command: what followed the command's name
     busy: bool = False  # stop: agents are still working in the background
     models: tuple = ()  # agent_stop: every model the agent ran on, as far as the tool says
+    agent_id: Optional[str] = None
+    transcript: Optional[str] = None  # the session's or, in agent_stop, the agent's own record of its messages
     held_before: bool = False  # agent_stop: it was already sent back once
 
     @property

@@ -45,6 +45,9 @@ MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes s
               "push": "verified code is committed to a new branch and pushed"}
 TICKET = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+|https?://\S+")
 COMMANDS = ("setup", "approve", "skip-logs", "status", "resume", "abort")  # words after /factory that don't describe work
+# What a token costs compared with plain input, roughly the same for all models. New input is mostly
+# written to the cache, and a cached token is read again cheaply on every later call.
+RELATIVE_PRICE = {"new_input": 1.25, "reread": 0.1, "output": 5}
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
 TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
 # What makes a design worth a principal engineer's time before the user sees it.
@@ -239,6 +242,11 @@ class Run:
     def log(self, event, **kw):
         with open(self.dir / "events.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": now(), "event": event, **kw}) + "\n")
+
+    def events(self, *kinds):
+        path = self.dir / "events.jsonl"
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        return [event for event in events if event["event"] in kinds]
 
     def plan(self):
         plan = load(self.dir / "plan.json", {}) or {}
@@ -490,13 +498,48 @@ def cmd_models(a):
         print(f"{name:20} {models[role.name]:24} {source}")
 
 
+def usage_rows(r):
+    """Who used how many tokens in this run: the main session, then each agent that was launched."""
+    main = [tool.read_usage(path, dt.datetime.fromisoformat(r.s["started"])) for path in r.s.get("transcripts", []) if path]
+    main = [usage for usage in main if usage]
+    rows = [("your session", {kind: sum(usage[kind] for usage in main) for kind in main[0]} if main else None)]
+    launches = {event.get("id"): event for event in r.events("agent_done")}  # an agent that was sent back stops twice
+    return rows + [(short_name(event["agent"]), event.get("usage")) for event in launches.values()]
+
+
+def relative_cost(usage):
+    return sum(usage[kind] * price for kind, price in RELATIVE_PRICE.items())
+
+
+def usage_report(r):
+    rows = usage_rows(r)
+    known = [(name, usage) for name, usage in rows if usage]
+    if not known:
+        return []
+    total = sum(relative_cost(usage) for _, usage in known)
+    lines = ["", "## Tokens used", "", "| Who | Calls | Written | New to read | Read again | Share of cost |", "|---|---|---|---|---|---|"]
+    for name, usage in known:
+        lines.append(f"| {name} | {usage['calls']} | {usage['output']:,} | {usage['new_input']:,} | {usage['reread']:,} "
+                     f"| {100 * relative_cost(usage) / total:.0f}% |")
+    lines += ["", f"Together about {total / 1000:,.0f}k tokens, counted as plain input. The share is an estimate from usual price ratios."]
+    unknown = [name for name, usage in rows if not usage]
+    return lines + ([f"Not counted, because {tool.NAME} didn't say: {', '.join(unknown)}."] if unknown else [])
+
+
+def cmd_usage(a):
+    """Tokens of the active run, the last one, or the one named."""
+    runs = sorted(path.parent.name for path in RUNS.glob("*/state.json"))
+    if not runs:
+        raise Refused("no factory runs yet")
+    r = Run(a.run or active_id() or runs[-1])
+    print("\n".join([f"{r.id}: {r.s['title']}", *(usage_report(r) or ["", "nothing is known about this run's tokens"])]))
+
+
 def model_report(r):
     """Which model each agent really ran on, so that a silent downgrade doesn't stay silent."""
     used = {}
-    for line in (r.dir / "events.jsonl").read_text(encoding="utf-8").splitlines():
-        event = json.loads(line)
-        if event["event"] == "agent_done":
-            used.setdefault(event["agent"], {}).update(dict.fromkeys(event["models"]))
+    for event in r.events("agent_done"):
+        used.setdefault(event["agent"], {}).update(dict.fromkeys(event["models"]))
     lines = []
     for agent, models in used.items():
         wanted, name = r.s.get("models", {}).get(agent), short_name(agent)
@@ -710,7 +753,9 @@ def check_guarded(session):
         raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
                       "not trusted, the factory was attached after this session began, or `--session` is missing or wrong. "
                       "Tell the user to trust the folder and open a new session in it.")
+    proof = load(seen, {})
     seen.unlink()
+    return proof
 
 
 def choose_mode(asked, request):
@@ -922,7 +967,7 @@ def flow_report(r):
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
-    check_guarded(a.session)
+    proof = check_guarded(a.session)
     prof = profile()
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
@@ -956,7 +1001,7 @@ def cmd_start(a):
     (d / "rules-before.md").write_text(read_rules(), encoding="utf-8")
     save(d / "state.json", {
         "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(), "models": agent_models(),
-        "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
+        "transcripts": [proof.get("transcript")], "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
@@ -1466,7 +1511,9 @@ def cmd_wait(a):
 def cmd_resume(a):
     r = Run()
     if a.session:
-        check_guarded(a.session)
+        transcript = check_guarded(a.session).get("transcript")
+        if transcript not in r.s.setdefault("transcripts", []):
+            r.s["transcripts"].append(transcript)
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
@@ -1495,7 +1542,7 @@ def report(r, headline):
     if was:
         L += ["", "Already failing before the run: " + ", ".join(was)]
     L += flow_report(r)
-    L += model_report(r)
+    L += model_report(r) + usage_report(r)
     if r.mode == "read-only":
         return L + ["", "## Findings", "", f"In {r.rel}/verifier/report.md"]
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
@@ -1835,7 +1882,8 @@ def cmd_hook(a):
         print(tool.refuse_call(f"[factory] hooks are called by {tool.NAME} only; they carry the user's own choices."))
         return
     if event.kind == "before_tool" and guard.starts_run(event):
-        write_atomic(GUARDED / request_file(event.session).name, now())  # proof for `start` and `resume`
+        # proof for `start` and `resume`
+        save(GUARDED / request_file(event.session).name, {"at": now(), "transcript": event.transcript})
     try:
         r = Run() if active_id() else None
     except Refused as e:
@@ -1868,7 +1916,8 @@ def answer_hook(event, r):
         return tool.hold(next_step(r) + "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input "
                          "\"question\"` and ask.")
     if event.kind == "agent_stop" and r and event.is_factory_agent:
-        r.log("agent_done", agent=event.agent, models=event.models)  # not in state.json: several agents can stop at once
+        # Not in state.json, because several agents can stop at once.
+        r.log("agent_done", agent=event.agent, id=event.agent_id, models=event.models, usage=tool.read_usage(event.transcript))
     if event.kind == "agent_stop" and r and not event.held_before:
         command = unrecorded_result(event.agent, r)
         if command:
@@ -1897,6 +1946,7 @@ def main():
         (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
     add("models", cmd_models, "show the model of each agent, or change it",
         (["changes"], {"nargs": "*", "metavar": "NAME=MODEL", "help": "a tier or an agent; an empty model goes back to the default"}))
+    add("usage", cmd_usage, "show the tokens a run used", (["run"], {"nargs": "?", "help": "a run's id; default: the latest"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
