@@ -21,6 +21,8 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
+- In the desktop app, a run in a worktree session ignored `--commit` and `--push`, couldn't record your design approval, and ran without its guards. Hooks now find the run in whichever worktree it is.
+- `start` and `resume` refuse to run when the hooks aren't active, for example in a folder that isn't trusted.
 - A file changed outside every task no longer slips through a pass.
 - A damaged run no longer blocks other sessions in the same repo.
 - Commands started by a check or eval no longer keep running afterwards.

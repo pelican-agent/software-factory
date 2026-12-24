@@ -28,6 +28,7 @@ FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
 ACTIVE = RUNS / "ACTIVE"
 REQUESTS = RUNS / "requests"  # what the user typed after /factory, per session; written by a hook only
+GUARDED = RUNS / "guarded"  # sessions whose hooks saw them start or resume a run; written by a hook only
 PROFILE = FDIR / "profile.json"
 CLAUDE_MD = ROOT / "CLAUDE.md"
 RULES_START = "<!-- factory:rules:start -->"
@@ -580,6 +581,16 @@ def request_file(session):
     return REQUESTS / (re.sub(r"[^\w-]", "_", session or "none") + ".json")
 
 
+def check_guarded(session):
+    """Refuse to run where no hook is watching: every rule about who may do what would silently be off."""
+    seen = GUARDED / request_file(session).name
+    if not session or not seen.exists():
+        raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
+                      "not trusted, the factory was attached after this session began, or `--session` is missing or wrong. "
+                      "Tell the user to trust the folder and open a new session in it.")
+    seen.unlink()
+
+
 def choose_mode(asked, request):
     """The user's typed option sets the limit. An agent may go lower than that, never higher."""
     allowed = request.get("mode", "local")
@@ -790,6 +801,7 @@ def flow_report(r):
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
+    check_guarded(a.session)
     prof = profile()
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
@@ -1328,6 +1340,8 @@ def cmd_wait(a):
 
 def cmd_resume(a):
     r = Run()
+    if a.session:
+        check_guarded(a.session)
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
@@ -1724,7 +1738,9 @@ def judge_call(data, r):
 
     if tool in ("Edit", "Write", "NotebookEdit"):
         if rel is None:
-            return None if in_temp(path) else f"{path} is outside this repo."
+            target = Path(os.path.realpath(Path(path).expanduser()))
+            other_checkout = any(folder in target.parents for folder in checkouts())
+            return None if in_temp(path) and not other_checkout else f"{path} is outside this run's folder."
         if not r:
             return "there is no active factory run, so factory agents can't write."
         sub = rel[len(rundir):] if rel.startswith(rundir) else None
@@ -1809,7 +1825,52 @@ def forges_user_choice(data):
     tool_input = data.get("tool_input") or {}
     target = tool_input.get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else (
         tool_input.get("file_path", "") if data.get("tool_name") in ("Edit", "Write", "NotebookEdit") else "")
-    return bool(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/requests\b", target))
+    return bool(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/(?:requests|guarded)\b", target))
+
+
+def checkouts():
+    """This folder and every other worktree of the same repo."""
+    git_folder, others = ROOT / ".git", []
+    if git_folder.is_file():  # a linked worktree or a submodule: "gitdir: <folder>"
+        git_folder = (ROOT / git_folder.read_text().partition("gitdir:")[2].strip()).resolve()
+        if git_folder.parent.name == "worktrees":
+            git_folder = git_folder.parent.parent
+            others.append(git_folder.parent)
+    others += [Path(file.read_text().strip()).parent for file in git_folder.glob("worktrees/*/gitdir")]
+    return [ROOT] + [folder.resolve() for folder in others if (folder / ".factory/factory.py").is_file()]
+
+
+def checkout_of(data):
+    """The checkout a hook call is about.
+
+    Claude Code may run the hooks of a worktree session from the main folder. The run is then found by
+    its session, and before there is a run by the folder the session works in.
+    """
+    known, working_in = checkouts(), Path(os.path.realpath(data.get("cwd") or ROOT))
+    here = next((folder for folder in (working_in, *working_in.parents) if folder in known), ROOT)
+    for folder in (here, *known):
+        active = folder / ".factory/runs/ACTIVE"
+        run_id = active.read_text().strip() if active.exists() else ""
+        session = folder / ".factory/runs" / run_id / "session"
+        if run_id and session.exists() and session.read_text().strip() == data.get("session_id"):
+            return folder
+    return here
+
+
+def pass_to(folder, event, text):
+    """Let the engine of another checkout answer, since it wrote the run state there."""
+    done = subprocess.run([sys.executable, str(folder / ".factory/factory.py"), "hook", event], input=text, text=True,
+                          capture_output=True, cwd=folder, env=dict(os.environ, FACTORY_HOOK_PASSED_ON="1"))
+    sys.stdout.write(done.stdout)
+    sys.stderr.write(done.stderr)
+    sys.exit(done.returncode)
+
+
+def note_guarded(data):
+    """Leave proof for `start` and `resume` that hooks are watching this session."""
+    command = (data.get("tool_input") or {}).get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else ""
+    if re.search(r"factory\.py[\"']?\s+(?:start|resume)\b", command) and not data.get("agent_id"):
+        write_atomic(GUARDED / request_file(data.get("session_id")).name, now())
 
 
 def deny(reason):
@@ -1818,10 +1879,16 @@ def deny(reason):
 
 
 def cmd_hook(a):
-    data = json.load(sys.stdin)
+    text = sys.stdin.read()
+    data = json.loads(text)
+    folder = ROOT if os.environ.get("FACTORY_HOOK_PASSED_ON") else checkout_of(data)
+    if folder != ROOT:
+        pass_to(folder, a.event, text)
     if a.event == "pre" and forges_user_choice(data):
         deny("hooks are called by Claude Code only; they carry the user's own choices.")
         return
+    if a.event == "pre":
+        note_guarded(data)
     try:
         r = Run() if active_id() else None
     except Refused as e:
