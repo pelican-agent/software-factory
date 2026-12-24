@@ -42,10 +42,15 @@ python3 tests/test_modes.py Shipping
 
 | Path | What |
 |---|---|
-| `.factory/factory.py` | The engine: run state, gates, hooks, commit and push |
+| `.factory/factory.py` | The engine: run state, gates, commit and push |
+| `.factory/guard.py` | Who may do what during a run |
+| `.factory/adapters/` | Everything specific to one coding tool. Nothing else may name it; a test checks that. |
+| `.factory/rules.py` | The factory's section in `CLAUDE.md` or `AGENTS.md` |
+| `.factory/paths.py` | Worktrees and file patterns |
 | `.factory/flows.py` | Personalised API and database tests |
 | `.factory/attach.sh` | Installs or updates the factory in a project |
-| `.claude/agents/`, `.claude/skills/` | What each agent is told to do |
+| `.factory/roles/`, `.factory/skill.md` | What each agent and the factory command are told to do. Words that differ between coding tools stand in `{{braces}}`. |
+| `.factory/sources.py` | Reads those files; the adapter turns them into the tool's own |
 | `tests/` | `support.py` plays the agents' part in a run |
 
 ## What a good change looks like
@@ -55,7 +60,7 @@ python3 tests/test_modes.py Shipping
 - **A prompt change needs a reason.** Say in the pull request which run made you change it.
 - **Standard library only,** and it must work on Python 3.9.
 - **Keep it simple.** Clear names, small functions. Docstrings say what the code doesn't.
-- **Update the docs** and add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md) when users will notice the change.
+- **Update the docs** and add a line under "Unreleased" at the top of [CHANGELOG.md](CHANGELOG.md), adding that heading if it is missing, when users will notice the change.
 
 ## Pull requests
 

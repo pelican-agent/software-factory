@@ -8,7 +8,7 @@ In a Claude Code session on this folder:
     /factory --flows create-order <request>                also run these personalised tests
     /factory --flows create-order --logs <request>         and look up their logs in Grafana
     /factory add a --json flag to the export command
-    /factory approve               approve the design by typing instead of clicking
+    /factory approve               approve the design you were shown by typing instead of clicking
     /factory status | resume | abort
 
 It asks its questions and shows you the design to approve, then runs alone and leaves the result uncommitted in the working tree, unless you typed `--commit` or `--push`.
@@ -30,7 +30,11 @@ A failed verdict opens a repair round, three at most. After that the run stops a
 
 `factory.py` and the hooks in `.claude/settings.json` enforce the rest: agents can't commit, push, publish or write through connectors; workers edit only their task's files and can't read the evals; nothing is planned or built before you approve the design; evals, criteria and checks are frozen before coding, and evals must fail first; a PASS counts only for the exact code it was given on. Shell commands are matched by pattern, so treat this as a guardrail, not a sandbox. The engine also stops if HEAD or any branch or tag moved.
 
-- **Tune it:** `.factory/profile.json` holds the checks, convention files, notes for the agents, files to ignore, worker count and repair rounds. Agent prompts are in `.claude/agents/factory-*.md`.
+- **Tune it:** `.factory/profile.json` holds the checks, convention files, notes for the agents, files to ignore, worker count and repair rounds. Agent prompts are in `.factory/roles/` and the command's in `.factory/skill.md`. After an edit, run `python3 .factory/factory.py generate`, which writes the files Claude Code loads. An update replaces both.
+- **Models:** `python3 .factory/factory.py models` shows the model of each agent. `models strongest=claude-opus-5-5`, `models worker=sonnet` or `models judge=fable` changes a tier or one agent; `models worker=` goes back to the default. An agent's own setting beats its tier's. They are kept in `profile.json` under `models`, separately for each coding tool. Fable can be billed as extra usage on some plans.
+- **Tokens:** `python3 .factory/factory.py usage [run id]` shows calls, tokens and share of cost for your session and each agent.
+- **Extra skills for an agent:** if you have installed a skill such as [ponytail](https://github.com/DietrichGebert/ponytail), an agent can start with it: `"skills": {"claude": {"worker": ["ponytail"]}}` in `profile.json`, then `python3 .factory/factory.py generate`. None is used by default, and the factory installs none. Keep style skills away from the agents that design and judge.
+- **Learned rules:** `python3 .factory/factory.py rules-file AGENTS.md` (or `CLAUDE.md`) moves them, with the list of personalised tests, and updates the agents. The setting is `rules_file` in `profile.json`. Commit the change before the next run.
 - **Another repo:** `.factory/attach.sh "/path/to/repo"`, then `/factory setup` there. Several paths work; so does running it again to update.
 - **No git:** the factory keeps a private baseline in `.factory/snapshot.git`. `python3 .factory/factory.py diff` shows the change either way.
 - **Worktrees:** a run belongs to the worktree it was started in, and its result stays there. A new worktree has these files only if you commit them.

@@ -52,10 +52,38 @@ class Approval(DesignTest):
 
     def test_typed_approval(self):
         self.design()
+        self.assertIn("type `/factory approve`", self.factory("design"))
         self.factory("needs-input", "approve the design")
-        self.assertIn("approved design", self.hook("command", command_name="factory", command_args="approve").stdout)
+        self.assertIn("approved design", self.type_command("Approve"))
+        self.assertIsNone(self.state()["waiting"])
+        self.assertIn("already approved", self.type_command("approve"))
         self.plan()
         self.factory("plan-ok")
+
+    def test_typed_approval_counts_only_for_the_version_shown(self):
+        self.design()
+        self.assertIn("NOT approved", self.type_command("approve"))
+        self.factory("design")
+        self.design(reason="Changed after it was shown.")
+        self.assertIn("NOT approved", self.type_command("approve"))
+        self.assertIsNone(self.state()["design"]["approved"])
+        self.factory("design")
+        self.type_command("approve")
+        self.assertTrue(self.state()["design"]["approved"])
+
+    def test_approval_with_conditions_is_not_an_approval(self):
+        self.design()
+        self.factory("design")
+        for typed in ("approve but rename the table", "approve the plan", "skip-logs please"):
+            self.assertIn("Nothing was recorded", self.type_command(typed))
+        self.assertIsNone(self.state()["design"]["approved"])
+        self.assertFalse((self.repo / ".factory/runs/requests").exists() and any((self.repo / ".factory/runs/requests").iterdir()))
+
+    def test_both_ways_are_offered(self):
+        self.design()
+        step = self.factory("next")
+        self.assertIn("ask with AskUserQuestion", step)
+        self.assertIn("by typing /factory approve", step)
 
     def test_changed_design_or_ask_needs_approval_again(self):
         self.approve()

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
-"""Software factory engine: run state, quality gates and Claude Code hooks.
+"""Software factory engine: run state, quality gates and hooks.
 
 The agents do the thinking. This file does the parts that must not depend on an
 agent's word: who may write where, whether checks and evals really passed, and
 whether the code still matches what was verified. Standard library only,
-Python 3.9+. Run `python3 .factory/factory.py --help` for the commands.
+Python 3.9+. Which coding tool runs the agents is the business of `adapters`, and who
+may do what is in `guard.py`. Run `python3 .factory/factory.py --help` for the commands.
 """
 import argparse
 import datetime as dt
@@ -21,22 +22,23 @@ import tempfile
 from pathlib import Path
 
 import flows
+import guard
+from adapters import tool
+from adapters.event import KINDS
 from flows import FlowProblem, stop_group
+from paths import ROOT, checkouts, overlap, owns
+from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
+                   split_at, split_rules)
+from sources import TIERS, SourceProblem, read_roles, read_skill
 
-ROOT = Path(__file__).resolve().parents[1]
 FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
 ACTIVE = RUNS / "ACTIVE"
 REQUESTS = RUNS / "requests"  # what the user typed after /factory, per session; written by a hook only
 GUARDED = RUNS / "guarded"  # sessions whose hooks saw them start or resume a run; written by a hook only
 PROFILE = FDIR / "profile.json"
-CLAUDE_MD = ROOT / "CLAUDE.md"
-RULES_START = "<!-- factory:rules:start -->"
-RULES_END = "<!-- factory:rules:end -->"
 FLOWS = FDIR / "flows"
 LOCAL = FDIR / "local.json"  # hosts and users on this machine; ignored by git
-FLOWS_START = "<!-- factory:flows:start -->"
-FLOWS_END = "<!-- factory:flows:end -->"
 # How far a run may go, from least to most.
 MODES = ("read-only", "local", "commit", "push")
 MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes stay uncommitted",
@@ -44,6 +46,9 @@ MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes s
               "push": "verified code is committed to a new branch and pushed"}
 TICKET = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+|https?://\S+")
 COMMANDS = ("setup", "approve", "skip-logs", "status", "resume", "abort")  # words after /factory that don't describe work
+# What a token costs compared with plain input, roughly the same for all models. New input is mostly
+# written to the cache, and a cached token is read again cheaply on every later call.
+RELATIVE_PRICE = {"new_input": 1.25, "reread": 0.1, "output": 5}
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
 TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
 # What makes a design worth a principal engineer's time before the user sees it.
@@ -55,8 +60,6 @@ REVIEW_TRIGGERS = {
     "close_or_irreversible": "options are close, or hard to reverse later",
     "user_requested": "the user asked for it",
 }
-# Factory bookkeeping, never part of the code being verified.
-EXCLUDE = (".factory", ".claude", "CLAUDE.md")
 SNAPSHOT = FDIR / "snapshot.git"
 # Used only when the folder has no git; its own .gitignore files count too.
 SNAPSHOT_IGNORE = [".DS_Store", ".env", ".env.*", "!.env.example", "*.pem", "*.key", "*.log", "*.rdb", "*.sqlite",
@@ -148,14 +151,32 @@ def take_snapshot():
     if not SNAPSHOT.exists():
         subprocess.run(["git", "init", "-q", "--bare", str(SNAPSHOT)], check=True, capture_output=True)
     (SNAPSHOT / "info").mkdir(exist_ok=True)
-    (SNAPSHOT / "info" / "exclude").write_text("\n".join(["/" + e for e in EXCLUDE] + SNAPSHOT_IGNORE) + "\n")
+    (SNAPSHOT / "info" / "exclude").write_text("\n".join(["/" + name for name in bookkeeping()] + SNAPSHOT_IGNORE) + "\n")
     git("add", "-A", ".")
     git("-c", "user.name=factory", "-c", "user.email=factory@localhost", "-c", "commit.gpgsign=false",
         "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "baseline")
 
 
-def excluded(rel):
-    return any(rel == e or rel.startswith(e + "/") for e in EXCLUDE)
+def rules_file():
+    """The name of the file that holds the learned rules, a setting of the project."""
+    name = (load(PROFILE) or {}).get("rules_file", tool.RULES_FILES[0])
+    if name not in tool.RULES_FILES:
+        raise Refused(f"`rules_file` in .factory/profile.json must be {' or '.join(tool.RULES_FILES)}")
+    return name
+
+
+def read_rules():
+    path = ROOT / rules_file()
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def bookkeeping():
+    """The factory's own files, never part of the code being verified."""
+    return {".factory", tool.FOLDER, tool.RULES_FILES[0], rules_file()}
+
+
+def excluded(rel, names):
+    return any(rel == name or rel.startswith(name + "/") for name in names)
 
 
 def refs_state():
@@ -174,8 +195,8 @@ def refs_state():
 def changed_files():
     out = set(git("diff", "HEAD", "--name-only", "-z", "--no-renames").decode().split("\0"))
     out |= set(git("ls-files", "-o", "--exclude-standard", "-z").decode().split("\0"))
-    skip = (load(PROFILE) or {}).get("ignore", [])
-    return sorted(f for f in out if f and not excluded(f) and not owns(skip, f))
+    skip, own = (load(PROFILE) or {}).get("ignore", []), bookkeeping()
+    return sorted(f for f in out if f and not excluded(f, own) and not owns(skip, f))
 
 
 def file_state(rel):
@@ -223,6 +244,11 @@ class Run:
         with open(self.dir / "events.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": now(), "event": event, **kw}) + "\n")
 
+    def events(self, *kinds):
+        path = self.dir / "events.jsonl"
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        return [event for event in events if event["event"] in kinds]
+
     def plan(self):
         plan = load(self.dir / "plan.json", {}) or {}
         if not isinstance(plan, dict):
@@ -256,6 +282,10 @@ class Run:
             if p.exists():
                 h.update(str(p.relative_to(self.dir)).encode() + b"\0" + p.read_bytes())
         return h.hexdigest()
+
+    @property
+    def rules_file(self):
+        return self.s.get("rules_file", tool.RULES_FILES[0])
 
     @property
     def mode(self):
@@ -394,43 +424,6 @@ def tail(path, n=25):
     return "\n".join(Path(path).read_text(errors="replace").splitlines()[-n:])
 
 
-# ---------------------------------------------------------------- globs
-
-def glob_re(g):
-    out, i = "", 0
-    while i < len(g):
-        if g.startswith("**/", i):
-            out, i = out + "(?:.*/)?", i + 3
-        elif g.startswith("**", i):
-            out, i = out + ".*", i + 2
-        elif g[i] == "*":
-            out, i = out + "[^/]*", i + 1
-        elif g[i] == "?":
-            out, i = out + "[^/]", i + 1
-        else:
-            out, i = out + re.escape(g[i]), i + 1
-    return re.compile(out + r"\Z")
-
-
-def owns(globs, rel):
-    return any(glob_re(g).match(rel) for g in globs)
-
-
-def overlap(a, b):
-    wild = re.compile(r"[*?]")
-    for x in a:
-        for y in b:
-            if not wild.search(y) and glob_re(x).match(y):
-                return True
-            if not wild.search(x) and glob_re(y).match(x):
-                return True
-            if wild.search(x) and wild.search(y):
-                px, py = wild.split(x)[0], wild.split(y)[0]
-                if px.startswith(py) or py.startswith(px):
-                    return True
-    return False
-
-
 # ---------------------------------------------------------------- commands
 
 MANIFESTS = ("package.json", "pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "Cargo.toml", "pyproject.toml",
@@ -447,6 +440,209 @@ def children(d):
     return sorted(x for x in d.iterdir() if x.is_dir() and not x.name.startswith(".") and x.name not in SKIP_DIRS)
 
 
+def tool_words():
+    return {**tool.WORDS, "rules_file": rules_file()}
+
+
+def tool_files():
+    """The agents and the factory command as the coding tool wants them: path to text."""
+    roles, models = read_roles(tool_words()), agent_models()
+    skills = skill_settings(roles)
+    return dict([tool.agent_file(role, models[role.name], skills.get(short_name(role.name), ())) for role in roles] + [tool.skill_file(read_skill(tool_words()))])
+
+
+def short_name(agent):
+    return agent[len("factory-"):] if agent.startswith("factory-") else agent
+
+
+def model_settings(changes=None):
+    """The user's own choices for this coding tool: a tier or an agent to a model name."""
+    everything = (load(PROFILE) or {}).get("models", {})
+    settings = {**(everything.get(tool.KEY, {}) if isinstance(everything, dict) else {}), **(changes or {})}
+    names = {*TIERS, *(short_name(role.name) for role in read_roles(tool_words()))}
+    for name, model in settings.items():
+        if name not in names:
+            raise Refused(f"models can be set for a tier or an agent, not for {name!r}. Use one of: {', '.join(sorted(names))}")
+        if model and not (isinstance(model, str) and tool.accepts_model(model)):
+            raise Refused(f"{model!r} is not a model name {tool.NAME} knows")
+    return {name: model for name, model in settings.items() if model}
+
+
+def skill_settings(roles):
+    """Skills the user has installed and wants an agent to start with: agent to skill names."""
+    everything = (load(PROFILE) or {}).get("skills", {})
+    settings = everything.get(tool.KEY, {}) if isinstance(everything, dict) else None
+    agents = {short_name(role.name) for role in roles}
+    if not isinstance(settings, dict) or not all(
+            isinstance(names, list) and all(isinstance(name, str) and re.fullmatch(r"[\w-]+(?::[\w-]+)?", name) for name in names)
+            for names in settings.values()):
+        raise Refused(f'`skills` in .factory/profile.json must look like {{"{tool.KEY}": {{"worker": ["skill-name"]}}}}')
+    unknown = sorted(set(settings) - agents)
+    if unknown:
+        raise Refused(f"`skills` in .factory/profile.json names unknown agents: {', '.join(unknown)}. Use {', '.join(sorted(agents))}")
+    return settings
+
+
+def agent_models():
+    """The model each agent is meant to run on: its own setting, else its tier's, else the default."""
+    settings = model_settings()
+    return {role.name: settings.get(short_name(role.name)) or settings.get(role.header["tier"]) or tool.MODELS[role.header["tier"]]
+            for role in read_roles(tool_words())}
+
+
+def cmd_models(a):
+    """Show the model of each agent, after changing some if asked."""
+    changes = {}
+    for change in a.changes:
+        name, equals, model = change.partition("=")
+        if not equals:
+            raise Refused(f"write changes as name=model, such as strongest=... or worker=...; {change!r} is not one")
+        changes[short_name(name)] = model
+    if changes:
+        if active_id():
+            raise Refused(f"run {active_id()} is active; its models can't change during it")
+        before, settings, current = tool_files(), model_settings(changes), load(PROFILE) or {}
+        others = {key: value for key, value in (current.get("models") or {}).items() if key != tool.KEY}
+        current["models"] = {**others, **({tool.KEY: settings} if settings else {})}
+        save(PROFILE, {key: value for key, value in current.items() if key != "models" or value})
+        replace_generated(before)
+        for note in dict.fromkeys(filter(None, map(tool.model_note, changes.values()))):
+            print("note: " + note)
+    models, settings = agent_models(), model_settings()
+    for role in read_roles(tool_words()):
+        name, tier = short_name(role.name), role.header["tier"]
+        source = "set for this agent" if name in settings else f"set for tier {tier}" if tier in settings else f"default for tier {tier}"
+        print(f"{name:20} {models[role.name]:24} {source}")
+
+
+def usage_rows(r):
+    """Who used how many tokens in this run: the main session, then each agent that was launched."""
+    main = [tool.read_usage(path, dt.datetime.fromisoformat(r.s["started"])) for path in r.s.get("transcripts", []) if path]
+    main = [usage for usage in main if usage]
+    rows = [("your session", {kind: sum(usage[kind] for usage in main) for kind in main[0]} if main else None)]
+    launches = {event.get("id"): event for event in r.events("agent_done")}  # an agent that was sent back stops twice
+    return rows + [(short_name(event["agent"]), event.get("usage")) for event in launches.values()]
+
+
+def relative_cost(usage):
+    return sum(usage[kind] * price for kind, price in RELATIVE_PRICE.items())
+
+
+def usage_report(r):
+    rows = usage_rows(r)
+    known = [(name, usage) for name, usage in rows if usage]
+    if not known:
+        return []
+    total = sum(relative_cost(usage) for _, usage in known)
+    lines = ["", "## Tokens used", "", "| Who | Calls | Written | New to read | Read again | Share of cost |", "|---|---|---|---|---|---|"]
+    for name, usage in known:
+        lines.append(f"| {name} | {usage['calls']} | {usage['output']:,} | {usage['new_input']:,} | {usage['reread']:,} "
+                     f"| {100 * relative_cost(usage) / total:.0f}% |")
+    lines += ["", f"Together about {total / 1000:,.0f}k tokens, counted as plain input. The share is an estimate from usual price ratios."]
+    unknown = [name for name, usage in rows if not usage]
+    return lines + ([f"Not counted, because {tool.NAME} didn't say: {', '.join(unknown)}."] if unknown else [])
+
+
+def cmd_usage(a):
+    """Tokens of the active run, the last one, or the one named."""
+    runs = sorted(path.parent.name for path in RUNS.glob("*/state.json"))
+    if not runs:
+        raise Refused("no factory runs yet")
+    r = Run(a.run or active_id() or runs[-1])
+    print("\n".join([f"{r.id}: {r.s['title']}", *(usage_report(r) or ["", "nothing is known about this run's tokens"])]))
+
+
+def model_report(r):
+    """Which model each agent really ran on, so that a silent downgrade doesn't stay silent."""
+    used = {}
+    for event in r.events("agent_done"):
+        used.setdefault(event["agent"], {}).update(dict.fromkeys(event["models"]))
+    lines = []
+    for agent, models in used.items():
+        wanted, name = r.s.get("models", {}).get(agent), short_name(agent)
+        others = [model for model in models if wanted and not tool.same_model(wanted, model)]
+        if not models:
+            lines.append(f"- {name}: not known, {tool.NAME} didn't say")
+        elif others:
+            lines.append(f"- **{name}: {', '.join(models)}, although `{wanted}` was chosen**")
+        else:
+            lines.append(f"- {name}: {', '.join(models)}")
+    return ["", "## Models used", "", *lines] if lines else []
+
+
+def cmd_rules_file(a):
+    """Make sure the rules file has the factory's section, after moving it to another file if asked."""
+    if active_id():
+        raise Refused(f"run {active_id()} is active; its rules file can't change during it")
+    current, wanted = rules_file(), a.name or rules_file()
+    if wanted not in tool.RULES_FILES:
+        raise Refused(f"the rules file can be {' or '.join(tool.RULES_FILES)}")
+    old_path, path = ROOT / current, ROOT / wanted
+    generated, learned = tool_files(), learned_lines(read_rules())
+    text = path.read_text(encoding="utf-8") if path.exists() else f"# {wanted}\n"
+    if not split_rules(text) and (RULES_START in text or RULES_END in text):
+        raise Refused(f"{wanted} must hold {RULES_START} and {RULES_END} once each, in that order, or not at all")
+    docs = (load(PROFILE) or {}).get("conventions", [])
+    if docs and not path.exists() and docs[0] != wanted:
+        text += f"\nRead {docs[0]} before changing code.\n"
+    path.write_text(add_rules(text, learned), encoding="utf-8")
+    if wanted != current:
+        if old_path.exists() and not old_path.samefile(path):
+            old_path.write_text(remove_factory_parts(old_path.read_text(encoding="utf-8")), encoding="utf-8")
+        save(PROFILE, {**(load(PROFILE) or {}), "rules_file": wanted})
+        sync_flow_section()
+        replace_generated(generated)
+        print(f"learned rules are now in {wanted}")
+    linked = tool.load_rules_from(ROOT, wanted)
+    if linked:
+        print(linked)
+
+
+def replace_generated(before):
+    """Write the tool's files again after a setting changed, except those the user has edited."""
+    for rel, text in tool_files().items():
+        path = ROOT / rel
+        if not path.exists() or path.read_text(encoding="utf-8") == before[rel]:
+            write_atomic(path, text)
+        elif path.read_text(encoding="utf-8") != text:
+            print(f"{rel} was edited by hand, so it was left alone. Make this change there yourself.")
+
+
+def adopt_edited_models():
+    """Before 1.1.0, models were chosen by editing the agent files. Turn that into settings before writing them anew."""
+    settings, adopted = model_settings(), {}
+    for role in read_roles(tool_words()):
+        name, path = short_name(role.name), ROOT / tool.agent_file(role, "")[0]
+        model = tool.model_edited_in(path.read_text(encoding="utf-8")) if path.exists() else None
+        if model and tool.accepts_model(model) and model != agent_models()[role.name] and name not in settings:
+            adopted[name] = model
+    if adopted:
+        current = load(PROFILE) or {}
+        save(PROFILE, {**current, "models": {**(current.get("models") or {}), tool.KEY: {**settings, **adopted}}})
+        print("kept the models you had chosen in the agent files: " + ", ".join(f"{name}={model}" for name, model in adopted.items()))
+
+
+def cmd_generate(a):
+    """Write the agents and the factory command as files the coding tool loads."""
+    if active_id():
+        raise Refused(f"run {active_id()} is active; its agents can't change during it")
+    if not a.keep:
+        adopt_edited_models()
+    files, written, kept = tool_files(), [], []
+    for rel, text in files.items():
+        path = ROOT / rel
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            continue
+        if path.exists() and a.keep:
+            kept.append(rel)
+            continue
+        write_atomic(path, text)
+        written.append(rel)
+    print(f"{len(files)} files for {tool.NAME}: {len(written)} written, {len(files) - len(written)} left as they were")
+    if kept:
+        print("different from .factory/roles and .factory/skill.md, and not overwritten: " + ", ".join(kept))
+
+
 def cmd_init(a):
     if PROFILE.exists() and not a.force:
         print(".factory/profile.json exists; use --force to detect again")
@@ -461,8 +657,10 @@ def cmd_init(a):
         targets = re.findall(r"^(lint|check|test|build)\s*:", (ROOT / "Makefile").read_text(errors="replace"), re.M)
         checks += [{"name": t, "run": f"make {t}", "timeout": 1200} for t in dict.fromkeys(targets)]
     docs = [d for d in ("CONTRIBUTING.md", "ARCHITECTURE.md", "AGENTS.md", "README.md", "docs") if (ROOT / d).exists()]
+    in_use = tool.rules_file_in_use(ROOT)
     save(PROFILE, {"languages": sorted(set(langs)), "checks": checks, "conventions": docs, "ignore": [],
-                   "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": []})
+                   "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": [],
+                   **({"rules_file": in_use} if in_use != tool.RULES_FILES[0] else {})})
     print(f"detected {', '.join(sorted(set(langs))) or 'no language'}; "
           f"checks: {', '.join(c['run'] for c in checks) or 'NONE, `/factory setup` will help you add them'}")
 
@@ -588,7 +786,9 @@ def check_guarded(session):
         raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
                       "not trusted, the factory was attached after this session began, or `--session` is missing or wrong. "
                       "Tell the user to trust the folder and open a new session in it.")
+    proof = load(seen, {})
     seen.unlink()
+    return proof
 
 
 def choose_mode(asked, request):
@@ -675,13 +875,13 @@ def record_logs(r, verdict):
 
 
 def skip_logs(r):
-    """Called by hooks only, on the user's own choice. Returns what to tell Claude."""
+    """Called by hooks only, on the user's own choice. Returns what to tell the main session."""
     if r.logs_due() != "ask":
         return "There is no unavailable log check to skip."
     r.s["logs"]["skipped"], r.s["waiting"] = True, None
     r.save()
     r.log("logs_skipped")
-    return "The user chose to go on without the logs. The report will say they were not verified. Run `factory.py next`."
+    return "The user chose to go on without the logs. The report will say they were not verified.\n" + next_step(r)
 
 
 def logs_question(r):
@@ -699,7 +899,7 @@ def log_report(r):
 
 
 def flow_section():
-    """The part of CLAUDE.md that remembers the flows. It names databases by label only, since the file is shared."""
+    """The part of the rules file that remembers the flows. It names databases by label only, since the file is shared."""
     lines = []
     for name, flow in flows.load_flows(FLOWS).items():
         databases = sorted({step["db"] for step in flow["steps"] if "db" in step})
@@ -713,19 +913,18 @@ def flow_section():
 
 
 def sync_flow_section():
-    """Make CLAUDE.md match the flow files. Returns whether it changed."""
-    old = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else ""
-    if (old.count(FLOWS_START), old.count(FLOWS_END)) not in ((0, 0), (1, 1)) or old.find(FLOWS_START) > old.find(FLOWS_END):
-        raise Refused(f"CLAUDE.md must hold {FLOWS_START} and {FLOWS_END} once each, in that order, or not at all")
-    section = flow_section()
-    if FLOWS_START in old:
-        before, _, rest = old.partition(FLOWS_START)
-        after = rest.partition(FLOWS_END)[2]
+    """Make the rules file match the flow files. Returns whether it changed."""
+    old, section = read_rules(), flow_section()
+    parts = split_at(old, FLOWS_START, FLOWS_END)
+    if not parts and (FLOWS_START in old or FLOWS_END in old):
+        raise Refused(f"{rules_file()} must hold {FLOWS_START} and {FLOWS_END} once each, in that order, or not at all")
+    if parts:
+        before, _, after = parts
         new = before + section + after if section else before.rstrip() + "\n" + after.lstrip("\n")
     else:
         new = old.rstrip() + "\n\n" + section + "\n" if section else old
     if new != old:
-        CLAUDE_MD.write_text(new, encoding="utf-8")
+        (ROOT / rules_file()).write_text(new, encoding="utf-8")
     return new != old
 
 
@@ -743,7 +942,7 @@ def cmd_flow(a):
     if a.action == "sync":
         flows.load_databases(LOCAL)
         changed = sync_flow_section()
-        print(f"{len(known)} flows are valid; CLAUDE.md " + ("updated" if changed else "already up to date"))
+        print(f"{len(known)} flows are valid; {rules_file()} " + ("updated" if changed else "already up to date"))
     elif a.action == "list":
         for name, flow in known.items():
             print(f"{name}: {flow['description']}")
@@ -801,7 +1000,7 @@ def flow_report(r):
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
-    check_guarded(a.session)
+    proof = check_guarded(a.session)
     prof = profile()
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
@@ -815,7 +1014,7 @@ def cmd_start(a):
         try:
             sync_flow_section()
         except FlowProblem as e:  # a broken flow nobody asked for must not stop the work
-            print(f"note: CLAUDE.md was not updated. {e}")
+            print(f"note: {rules_file()} was not updated. {e}")
     if not has_git():
         take_snapshot()
     base = refs_state()
@@ -832,15 +1031,16 @@ def cmd_start(a):
     d = RUNS / rid
     for sub in ("design-review", "evals", "verifier", "log-check", "judge", "memory", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
-    (d / "CLAUDE.md.before").write_text(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
+    (d / "rules-before.md").write_text(read_rules(), encoding="utf-8")
     save(d / "state.json", {
-        "id": rid, "title": a.title, "mode": mode, "remote": remote, "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
+        "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(), "models": agent_models(),
+        "transcripts": [proof.get("transcript")], "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
         "logs": {"names": log_names, "record": None, "skipped": False} if log_names else None,
-        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "approved": None},
+        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "shown": None, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
     write_atomic(d / "session", a.session or "")
     write_atomic(ACTIVE, rid)
@@ -883,6 +1083,8 @@ def cmd_checks(a):
     r.save()
     print(f"Code: {res['fingerprint']}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
+    if a.baseline:
+        print(next_step(r))
 
 
 def cmd_diff(a):
@@ -999,6 +1201,8 @@ def design_page(r):
         report = (r.dir / "design-review" / "report.md").read_text(encoding="utf-8")
         lines += ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
                   re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
+    lines += ["", "## Your decision", "", f"To approve this version, choose Approve when asked, or type `{tool.WORDS['command']} approve`. "
+              "To change it, say what should be different."]
     return "\n".join(lines) + "\n"
 
 
@@ -1025,6 +1229,8 @@ def cmd_design(a):
         raise Refused("there is no checked design yet. Run `factory.py next`.")
     page = design_page(r)
     write_atomic(r.dir / "design.md", page)
+    r.s["design"]["shown"] = r.design_hash()
+    r.save()
     print(page)
     print(f"Also in {r.rel}/design.md")
 
@@ -1047,16 +1253,25 @@ def record_design_review(r, verdict):
     print(f"design review: {verdict} recorded for design {design}")
 
 
-def approve_design(r):
-    """Called by hooks only, on the user's own answer. Returns what to tell Claude."""
+def approve_design(r, typed=False):
+    """Called by hooks only, on the user's own answer. Returns what to tell the main session.
+
+    A click answers a question that names the version. Typed words don't, so they count only for the
+    version that was shown last.
+    """
+    if r.design_approved():
+        return "This design is already approved.\n" + next_step(r)
     if not r.design_checked():
         return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
     if r.design_review_due():
         return "The principal engineer has not reviewed this design yet, so it can't be approved. Run `factory.py next`."
+    if typed and r.s["design"].get("shown") != r.design_hash():
+        return ("NOT approved: this version of the design has not been shown to the user yet. Run `factory.py design`, show them "
+                "that page and ask again.")
     r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
     r.save()
     r.log("design_approved", design=r.design_hash())
-    return f"The user approved design {r.design_hash()}. It is recorded. Run `factory.py next`."
+    return f"The user approved design {r.design_hash()}. It is recorded.\n{next_step(r)}"
 
 
 def cmd_plan_ok(a):
@@ -1079,7 +1294,7 @@ def cmd_plan_ok(a):
             errs.append(f"task {t.get('id')}: missing {', '.join(miss)}")
             continue
         for g in t["files"]:
-            if g.startswith("/") or ".." in g.split("/") or excluded(g.rstrip("/*")) or g in ("*", "**", "**/*"):
+            if g.startswith("/") or ".." in g.split("/") or excluded(g.rstrip("/*"), bookkeeping()) or g in ("*", "**", "**/*"):
                 errs.append(f"task {t['id']}: files entry {g!r} must be a specific path inside the repo, not factory files")
         for dep in t.get("depends_on", []):
             if dep not in ids:
@@ -1135,6 +1350,7 @@ def cmd_plan_ok(a):
     r.save()
     r.log("plan_ok", tasks=ids)
     print(f"plan accepted: {len(tasks)} tasks, {len(evals)} evals")
+    claim_wave(r)
 
 
 def cmd_amend(a):
@@ -1153,14 +1369,8 @@ def cmd_amend(a):
     print("evals re-frozen; the change will be shown to the user in the report")
 
 
-def cmd_wave(a):
-    r = Run()
-    r.check_builds()
-    if not r.s["plan_ok"]:
-        raise Refused("the plan is not accepted yet")
-    r.check_design_approved()
-    if r.in_progress():
-        raise Refused("still in progress: " + ", ".join(t["id"] for t in r.in_progress()))
+def claim_wave(r):
+    """Mark the next tasks that can run in parallel as in progress. Returns them."""
     picked, cap = [], profile().get("max_parallel_workers", 3)
     for t in r.tasks():
         if r.status(t["id"]) != "todo" or len(picked) >= cap:
@@ -1170,15 +1380,23 @@ def cmd_wave(a):
         if any(overlap(t["files"], p["files"]) for p in picked):
             continue
         picked.append(t)
-    if not picked:
-        raise Refused("no task is ready")
     for t in picked:
         r.s["tasks"][t["id"]] = "in_progress"
-    r.save()
-    r.log("wave", tasks=[t["id"] for t in picked])
-    print("Launch one factory-worker per task, all in one message:")
-    for t in picked:
-        print(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})")
+    if picked:
+        r.save()
+        r.log("wave", tasks=[t["id"] for t in picked])
+    return picked
+
+
+def cmd_wave(a):
+    r = Run()
+    r.check_builds()
+    if not r.s["plan_ok"]:
+        raise Refused("the plan is not accepted yet")
+    r.check_design_approved()
+    if not r.in_progress() and not claim_wave(r):
+        raise Refused("no task is ready")
+    print(next_step(r))
 
 
 def cmd_task_done(a):
@@ -1195,6 +1413,8 @@ def cmd_task_done(a):
             print("Files changed that no task owns. The verifier can't pass the run until a repair task owns "
                   "or restores them: " + ", ".join(stray))
     r.save()
+    if not r.in_progress():
+        claim_wave(r)
     print(next_step(r))
 
 
@@ -1240,6 +1460,8 @@ def cmd_record(a):
     (rep / f"report-round{r.s['round']}.md").write_text(text)
     r.s["records"][a.who] = {"verdict": a.verdict, "fingerprint": fp, "round": r.s["round"], "at": now()}
     r.save()
+    if a.lesson:
+        r.log("lesson", who=a.who, text=a.lesson)
     r.log("verdict", who=a.who, verdict=a.verdict, round=r.s["round"])
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
 
@@ -1286,24 +1508,43 @@ def judge_gate(r, fp):
         raise Refused("PASS refused:\n  - " + "\n  - ".join(bad))
 
 
-def split_rules(text):
-    if text.count(RULES_START) != 1 or text.count(RULES_END) != 1:
-        return None
-    a, rest = text.split(RULES_START)
-    if RULES_END not in rest:
-        return None
-    mid, b = rest.split(RULES_END)
-    return a, mid, b
+def went_wrong(r):
+    """What the memory agent could learn from, as the engine saw it. Empty after a clean run."""
+    reasons = []
+    if r.s["round"]:
+        reasons.append("repair rounds")
+    if r.s["amendments"]:
+        reasons.append("corrected evals")
+    if len(r.events("design_ok")) > 1:
+        reasons.append("a revised design")
+    if r.events("stray_files"):
+        reasons.append("changed files that no task owned")
+    if any(event["failed"] and not event.get("baseline") for event in r.events("checks", "evals", "flows")):
+        reasons.append("failed checks or evals")
+    if any(event["verdict"] == "FAIL" for event in r.events("verdict")):
+        reasons.append("a failed verdict")
+    if r.events("lesson"):
+        reasons.append("a lesson an agent reported")
+    return reasons
+
+
+def memory_recorded(r):
+    return (r.s["records"].get("memory") or {}).get("round") == r.s["round"]
+
+
+def memory_due(r):
+    """The memory agent runs once per round, and only when there is something to learn from."""
+    return bool(went_wrong(r)) and not memory_recorded(r)
 
 
 def check_memory(r):
-    cur = split_rules(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
+    cur = split_rules(read_rules())
     if not cur:
-        raise Refused(f"CLAUDE.md must hold {RULES_START} and {RULES_END} exactly once, in that order")
-    old = split_rules((r.dir / "CLAUDE.md.before").read_text())
+        raise Refused(f"{r.rules_file} must hold {RULES_START} and {RULES_END} exactly once, in that order")
+    old = split_rules((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     if old and (old[0], old[2]) != (cur[0], cur[2]):
         raise Refused("only the text between the factory rules markers may change; restore the rest")
-    rules = [x for x in cur[1].splitlines() if x.strip().startswith("- ")]
+    rules = rule_lines(read_rules())
     if len(rules) > 40:
         raise Refused(f"{len(rules)} learned rules; merge or drop until there are 40 or fewer")
     if not (r.dir / "memory" / "report.md").exists():
@@ -1341,7 +1582,9 @@ def cmd_wait(a):
 def cmd_resume(a):
     r = Run()
     if a.session:
-        check_guarded(a.session)
+        transcript = check_guarded(a.session).get("transcript")
+        if transcript not in r.s.setdefault("transcripts", []):
+            r.s["transcripts"].append(transcript)
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
@@ -1350,7 +1593,7 @@ def cmd_resume(a):
     print(next_step(r))
 
 
-def report(r, headline):
+def report(r, headline, passed=False):
     files = changed_files()
     ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
     before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
@@ -1370,6 +1613,7 @@ def report(r, headline):
     if was:
         L += ["", "Already failing before the run: " + ", ".join(was)]
     L += flow_report(r)
+    L += model_report(r) + usage_report(r)
     if r.mode == "read-only":
         return L + ["", "## Findings", "", f"In {r.rel}/verifier/report.md"]
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
@@ -1380,10 +1624,9 @@ def report(r, headline):
             L.append(f"| {e['id']} (rubric) | {e['category']} | - | {mark(g.get(e['id'], {}).get('pass'))} |")
     if r.s["amendments"]:
         L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
-    old = split_rules((r.dir / "CLAUDE.md.before").read_text())
-    cur = split_rules(CLAUDE_MD.read_text()) if CLAUDE_MD.exists() else None
-    new = [x for x in (cur[1] if cur else "").splitlines() if x.startswith("- ") and x not in (old[1] if old else "")]
-    return L + ["", "## Rules added to CLAUDE.md", ""] + (new or ["None"])
+    before = rule_lines((r.dir / "rules-before.md").read_text(encoding="utf-8"))
+    new = [rule for rule in rule_lines(read_rules()) if rule not in before]
+    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None. Nothing went wrong, so there was nothing to learn from." if passed and not memory_recorded(r) else "None"])
 
 
 def close(r, phase, lines):
@@ -1450,8 +1693,8 @@ def ship(r, files):
     if altered:
         return lines + ["", "**Not pushed.** A commit hook changed the code after it was verified: " + ", ".join(altered) +
                         ". Review that before you push."]
-    if git("status", "--porcelain", "--", "CLAUDE.md"):
-        lines += ["`CLAUDE.md` has uncommitted changes, such as learned rules. They are left for you."]
+    if git("status", "--porcelain", "--", r.rules_file):
+        lines += [f"`{r.rules_file}` has uncommitted changes, such as learned rules. They are left for you."]
     if r.mode == "commit":
         return lines + [f"Not pushed. To push: `git push -u <remote> {branch}`"]
     remote = r.s["remote"]
@@ -1485,10 +1728,11 @@ def cmd_finish(a):
     if broken_checks(r):
         raise Refused("checks fail: " + ", ".join(broken_checks(r)))
     judge_gate(r, fingerprint())
-    if (r.s["records"].get("memory") or {}).get("round") != r.s["round"]:
-        raise Refused("factory-memory has not run for this round")
-    check_memory(r)
-    lines = report(r, "**Verified and judged. Ready for your review.**")
+    if memory_due(r):
+        raise Refused(f"factory-memory has not run for this round, and there was {', '.join(went_wrong(r))}")
+    if memory_recorded(r):
+        check_memory(r)
+    lines = report(r, "**Verified and judged. Ready for your review.**", passed=True)
     if r.mode in ("commit", "push"):
         lines += ["", "## Commit and push", ""] + ship(r, changed_files())
     close(r, "done", lines)
@@ -1509,11 +1753,20 @@ def cmd_abort(a):
         raise Refused(f"{e}\nIf the run's own files are damaged, close it with `abort --force --reason ...`.")
 
 
+def ask_user(question, options, purpose, typed):
+    """How to get a decision that a hook records: by clicking where the coding tool has that, and by typing."""
+    by_typing = f"run `needs-input \"{purpose} by typing {tool.WORDS['command']} {typed}\"` and ask for that"
+    if not tool.ASK_WITH:
+        return by_typing
+    return (f"ask with {tool.ASK_WITH}, using exactly the question \"{question}\" and the options {options}. "
+            f"If you can't ask that way, {by_typing}")
+
+
 def log_step(r):
     if r.logs_due() == "check":
         return "launch factory-log-checker, because the user asked for the logs"
-    return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then ask with AskUserQuestion, using "
-            f"exactly the question \"{logs_question(r)}\" and the options `Go on without logs`, `Try again` and `Stop`")
+    return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then "
+            + ask_user(logs_question(r), "`Go on without logs`, `Try again` and `Stop`", "go on without the logs", "skip-logs"))
 
 
 def design_step(r):
@@ -1529,9 +1782,8 @@ def design_step(r):
     review = r.design_review()
     if review and review["verdict"] == "FAIL" and not state["sent_back"]:
         return (f"launch factory-orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
-    return ("run `python3 .factory/factory.py design`, show the user that page, then ask with AskUserQuestion, using exactly "
-            f"the question \"{approval_question(r)}\" and the options `Approve`, `Change it`, `Principal engineer review` "
-            "and `Stop`")
+    return "run `python3 .factory/factory.py design`, show the user that page, then " + ask_user(
+        approval_question(r), "`Approve`, `Change it`, `Principal engineer review` and `Stop`", "approve the design", "approve")
 
 
 def next_step(r):
@@ -1559,8 +1811,9 @@ def next_step(r):
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
         return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
     if r.in_progress():
-        return head + ("workers own " + ", ".join(t["id"] for t in r.in_progress()) +
-                       ". When a worker reports it finished, run `task-done <id>`; if it is blocked, `rework --reason ...`")
+        tasks = "\n".join(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})" for t in r.in_progress())
+        return head + ("launch one factory-worker for each of these tasks that has none yet, all in one message. When one reports DONE, "
+                       f"run `task-done <id>`; if one is blocked, wait for the others, then `rework --reason ...`\n{tasks}")
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
         return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
@@ -1578,11 +1831,11 @@ def next_step(r):
         if rec["verdict"] == "FAIL":
             if not spent:
                 return head + "run `python3 .factory/factory.py rework`"
-            if (s["records"].get("memory") or {}).get("round") != s["round"]:
+            if memory_due(r):
                 return head + "repair rounds are used up. Launch factory-memory, then abort"
             return head + "run `python3 .factory/factory.py abort --reason \"...\"` and tell the user what still fails"
-    if (s["records"].get("memory") or {}).get("round") != s["round"]:
-        return head + "launch factory-memory"
+    if memory_due(r):
+        return head + f"launch factory-memory; there was {', '.join(went_wrong(r))}"
     return head + "run `python3 .factory/factory.py finish` and give the user its summary"
 
 
@@ -1609,274 +1862,39 @@ def cmd_status(a):
 
 # ---------------------------------------------------------------- hooks
 
-GIT_READ = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe",
-            "cat-file", "merge-base", "rev-list", "shortlog", "for-each-ref", "check-ignore", "diff-tree",
-            "diff-index", "name-rev", "show-ref", "whatchanged", "archive", "version", "--version", "help"}
-# Tools of the desktop app that only draw its progress list and next-step box.
-APP_DISPLAY_TOOLS = {"mcp__ccd_turn__update_plan", "mcp__ccd_turn__wrap_up"}
-SHIP = re.compile(
-    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:publish|version|unpublish|deprecate)\b|\bgh\s+(?:pr|release|repo|workflow|api|issue)\b"
-    r"(?!\s+(?:view|list|status|diff|checks)\b)|\b(?:docker|podman)\s+push\b|\bterraform\s+(?:apply|destroy|import)\b"
-    r"|\bkubectl\s+(?!get\b|describe\b|logs\b|version\b|config\b)\w+|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
-    r"|\bmvnw?\b[^;&|]*\b(?:deploy|release:\w+)\b|\bgradlew?\b[^;&|]*\bpublish\w*|\bcargo\s+publish\b|\btwine\s+upload\b")
-GIT = re.compile(r"(?:^|[\s;&|()`\"'/{])git((?:\s+(?:-[Cc]\s+(?:\"[^\"]*\"|'[^']*'|\S+)|--?[\w-]+(?:=\S+)?))*)\s+([\w-]+)([^;&|\n)]*)")
-READ_VERBS = {"get", "list", "search", "fetch", "lookup", "read", "query", "find", "describe", "view", "resolve"}
-VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", "linear", "notion", "atlassian", "sentry"}
-STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
-          "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
-          "run-flows": "factory-verifier", "record logs": "factory-log-checker", "record judge": "factory-judge", "record memory": "factory-memory"}
-CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
-
-
-def mcp_reads(tool):
-    words = [w.lower() for w in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+", tool.split("__")[-1])]
-    while words and words[0] in VENDORS:
-        words = words[1:]
-    return bool(words) and words[0] in READ_VERBS
-
-
-def git_problem(cmd):
-    for m in GIT.finditer(cmd):
-        sub, rest = m.group(2), m.group(3).strip()
-        if sub in GIT_READ:
-            if re.search(r"(?:^|\s)(?:--output\b|-O\b)", rest) or (sub == "archive" and re.search(r"(?:^|\s)-o", rest)):
-                return "git " + sub + " --output"
-            continue
-        if sub == "branch" and re.fullmatch(r"(?:--show-current|-a|-r|-v+|--list.*)?", rest):
-            continue
-        if sub == "worktree" and rest.startswith("list"):
-            continue
-        if sub == "stash" and rest.split(" ")[0] in ("list", "show"):
-            continue
-        return "git " + sub
-    return None
-
-
-def rel_to_root(p, cwd):
-    q = Path(p).expanduser()
-    q = Path(os.path.realpath(q if q.is_absolute() else Path(cwd or ROOT) / q))
-    try:
-        return q.relative_to(ROOT).as_posix()
-    except ValueError:
-        return None
-
-
-def in_temp(p):
-    q = os.path.realpath(os.path.expanduser(p))
-    temps = {os.path.realpath(x) for x in ("/tmp", "/private/tmp", tempfile.gettempdir())}
-    return any(q.startswith(t + "/") for t in temps)
-
-
-# Credentials the database client reads by itself. No agent needs to see them.
-CREDENTIAL_FILES = re.compile(r"\.pgpass\b|\bPGPASS(?:FILE|WORD)\b|\.pg_service\.conf\b|\.my\.cnf\b")
-# A client run directly on this machine; one inside a container (`docker exec db psql`) is the repo's own test database.
-DATABASE_CLIENT = re.compile(r"(?:^|[;&|({`\n]\s*|\b(?:sudo|env|time|xargs)\s+|-c\s+[\"'])(?:\w+=\S*\s+)*(?:\S*/)?"
-                             r"(?:psql|pg_dump|pg_restore|pg_dumpall|createdb|dropdb|mysql|mysqldump|mongosh|sqlcmd)\b(?!\.|/)")
-SQL_WRITE = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|merge\s+into|truncate\s+\w|"
-                       r"(?:drop|alter|create)\s+(?:table|schema|database|index|view|role|user|function)|grant\s+\w+\s+on)\b", re.I)
-
-
-REPORT_FILE = re.compile(r">{1,2}\s*[\"']?([^\s\"';|&<>]+\.(?:md|json|jsonl|txt|csv))\b")
-HEREDOC = re.compile(r"<<(-?)\s*([\"']?)(\w+)\2")
-
-
-def without_report_text(command):
-    """The command without text it only saves with `cat > report.md <<END`, which isn't run.
-
-    Anything that could run the text keeps it: a pipe, a script file, a file used again in the same
-    command, or shell substitution inside the text.
-    """
-    kept, lines = [], command.split("\n")
-    while lines:
-        line = lines.pop(0)
-        kept.append(line)
-        start, target = HEREDOC.search(line), REPORT_FILE.search(line)
-        if not start or not target or line.count("<<") > 1 or "|" in line or not re.search(r"(?:^|[;&]\s*)cat\b[^;&]*$", line[:start.start()]):
-            continue
-        strip_tabs, quote, end = start.groups()
-        length = next((i for i, text in enumerate(lines) if (text.lstrip("\t") if strip_tabs else text) == end), None)
-        if length is None:
-            continue
-        text, after = "\n".join(lines[:length]), "\n".join(kept[:-1] + lines[length + 1:])
-        if (quote or not re.search(r"\$\(|`", text)) and Path(target.group(1)).name not in after:
-            lines = lines[length + 1:]
-    return "\n".join(kept)
-
-
-# The engine, its settings and run state, and what Claude Code loads: agents, skills and hooks.
-FACTORY_FILE = re.compile(
-    r"(?:^|/)\.factory(?:/(?:\*+|factory\.py|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh|runs(?:/(?:\*+|ACTIVE|(?:requests|guarded)(?:/.*)?)?)?)?)?$"
-    r"|(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills)[^/]*(?:/.*)?)?)?$"
-    r"|^(?:\$\{?\w+\}?/)?state\.json$|\.factory/runs/.*state\.json$")
-CHANGES_ALL_ARGUMENTS = {"rm", "mv", "rmdir", "unlink", "truncate", "chmod", "chown", "touch", "tee", "shred", "dd"}
-CHANGES_LAST_ARGUMENT = {"cp", "ln", "install", "rsync"}
-
-
-def written_paths(command):
-    """The paths a shell command names as something it changes, as far as its text shows."""
-    for name, value in re.findall(r"(?:^|[\s;&])(\w+)=(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)", command):
-        command = re.sub(rf"\$\{{{name}\}}|\${name}\b", lambda _: value.strip("\"'"), command)
-    command = re.sub(r"\$\((?:pwd|git rev-parse --show-toplevel)\)|`pwd`", ".", command)
-    paths = re.findall(r">{1,2}\|?\s*[\"']?([^\s\"';|&<>()]+)", command)
-    for part in re.split(r"[;\n|&(){}`]+", command):
-        try:
-            words = shlex.split(part)
-        except ValueError:  # a quote that spans a separator
-            words = part.replace("'", " ").replace('"', " ").split()
-        while words and (words[0] in ("sudo", "env", "xargs", "command", "then", "do", "else") or re.match(r"\w+=", words[0])):
-            words.pop(0)
-        if not words:
-            continue
-        program, arguments = Path(words[0]).name, [word for word in words[1:] if not word.startswith("-")]
-        if program in CHANGES_ALL_ARGUMENTS or (
-                program in ("sed", "perl", "ruby") and any(re.match(r"-\w*i|--in-place", word) for word in words[1:])):
-            paths += [word.partition("of=")[2] or word for word in arguments]
-        elif program in CHANGES_LAST_ARGUMENT:
-            paths += arguments[-1:]
-        elif program == "find" and re.search(r"-delete\b|-exec\s+rm\b", part):
-            paths += arguments[:1]
-        elif program in ("sh", "bash", "zsh", "eval"):
-            paths += written_paths(" ".join(arguments))
-    return paths
-
-
-def writes_sql(inputs):
-    """Whether a connector call carries SQL that changes data, whatever the tool is called."""
-    return any(isinstance(value, str) and SQL_WRITE.search(value) for value in inputs.values())
-
-
-def judge_call(data, r):
-    """Reason to deny this tool call, or None."""
-    tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
-    who = data.get("agent_type") if data.get("agent_id") else None
-    cwd = data.get("cwd")
-    rundir = (r.rel + "/") if r else None
-
-    if tool in APP_DISPLAY_TOOLS:
-        return None
-    if tool.startswith("mcp__"):
-        if not mcp_reads(tool):
-            return (f"{tool} may change something outside this repo. During a factory run connectors are read-only. "
-                    "Put what you wanted to do in the final summary for the user.")
-        if writes_sql(inp):
-            return "this query changes data. During a factory run connectors are read-only."
-        return None
-
-    if tool in ("Bash", "PowerShell"):
-        cmd = without_report_text(inp.get("command", ""))
-        g = git_problem(cmd)
-        if g:
-            return (f"`{g}` is off during a factory run. Leave the changes in the working tree: the user takes it from "
-                    "there, or `finish` commits them if the user chose that. Read-only git (status, diff, log, show) works.")
-        if SHIP.search(cmd):
-            return "publishing, releasing and deploying are off during a factory run; the user does those."
-        if CREDENTIAL_FILES.search(cmd):
-            return "stored database credentials are off limits. `run-flows` uses them without showing them."
-        if DATABASE_CLIENT.search(cmd):
-            return ("agents don't connect to databases directly during a factory run. Use the repo's own tests, or "
-                    "`run-flows` if the user asked for personalised tests.")
-        for m in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", cmd):
-            key = m.group(1) if m.group(1) != "record" else f"record {m.group(2)}"
-            if key in STAGES and who != STAGES[key]:
-                return f"only {STAGES[key]} may run `factory.py {key}`. Launch that agent."
-            if key in CONDUCTOR and who:
-                return f"only the main session may run `factory.py {key}`. Report back instead."
-            if key == "run-evals" and who == "factory-worker":
-                return "workers don't see or run the evals; work from the task and the acceptance criteria."
-        if who == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", cmd):
-            return "workers don't see the evals; work from the task and the acceptance criteria."
-        protected = [path for path in written_paths(cmd) if FACTORY_FILE.search(path)]
-        if protected:
-            return f"the factory's own files can't be changed during a run: {', '.join(protected)}"
-        return None
-
-    if tool == "AskUserQuestion":
-        return "only the user answers questions; leave `answers` out." if inp.get("answers") else None
-
-    path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
-    rel = rel_to_root(path, cwd) if path else ""
-
-    if tool in ("Read", "Grep", "Glob"):
-        if CREDENTIAL_FILES.search(str(path)):
-            return "stored database credentials are off limits."
-        if who == "factory-worker" and rel is not None and (rel + "/").startswith(".factory/"):
-            if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|design\.json|plan\.json|verifier/report[^/]*\.md))", rel)):
-                return "workers don't see the evals; read requirements.md, plan.json or the verifier report."
-        return None
-
-    if tool in ("Edit", "Write", "NotebookEdit"):
-        if rel is None:
-            target = Path(os.path.realpath(Path(path).expanduser()))
-            other_checkout = any(folder in target.parents for folder in checkouts())
-            return None if in_temp(path) and not other_checkout else f"{path} is outside this run's folder."
-        if not r:
-            return "there is no active factory run, so factory agents can't write."
-        sub = rel[len(rundir):] if rel.startswith(rundir) else None
-        if sub == "state.json":
-            return "state.json is written by factory.py only."
-        if who == "factory-worker":
-            globs = [g for t in r.in_progress() for g in t["files"]]
-            if owns(globs, rel):
-                return None
-            return (f"{rel} is not owned by a task in this wave (owned: {', '.join(globs) or 'nothing'}). If the task "
-                    "can't be done without it, stop and report BLOCKED with the file and the reason.")
-        if who == "factory-memory":
-            ok = rel == "CLAUDE.md" or (sub or "").startswith("memory/")
-        elif who == "factory-orchestrator":
-            ok = sub in ("design.json", "plan.json", "evals.json") or (sub or "").startswith("evals/")
-            if ok and sub != "design.json" and not r.design_approved():
-                return ("the user approves the design before the plan and evals are written. Finish design.json, "
-                        "run `design-ok` and report back.")
-        elif who == "factory-log-checker":
-            ok = (sub or "").startswith("log-check/")
-        elif who == "factory-principal-engineer":
-            ok = (sub or "").startswith("design-review/")
-        elif who in ("factory-verifier", "factory-judge"):
-            ok = (sub or "").startswith(who.split("-")[1] + "/")
-        elif who is None:
-            ok = sub == "requirements.md"
-        else:
-            ok = False
-        if not ok:
-            return f"{who or 'the main session'} doesn't write {rel} during a factory run. Hand it to the agent whose job it is."
-    return None
-
-
-def hook_on_damaged_run(a, data, problem):
+def on_damaged_run(event, problem):
     """Unreadable run state fails closed for the factory's own calls and leaves every other session alone."""
     session_file = RUNS / active_id() / "session"
     session = session_file.read_text().strip() if session_file.exists() else ""
-    ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
-    if a.event != "pre" or not (ours or (session and session == data.get("session_id"))):
+    if event.kind != "before_tool" or not (event.is_factory_agent or (session and session == event.session)):
         return
-    command = (data.get("tool_input") or {}).get("command", "")
-    if re.fullmatch(r"python3 \.factory/factory\.py abort --force --reason (?:\"[^\"`$]*\"|'[^']*'|[\w-]+)", command.strip()):
-        return
-    raise Refused(f"{problem}\nTell the user. To close the run: `python3 .factory/factory.py abort --force --reason \"...\"`")
+    if not guard.closes_damaged_run(event):
+        raise Refused(f"{problem}\nTell the user. To close the run: `python3 .factory/factory.py abort --force --reason \"...\"`")
 
 
-def hook_user_answer(data, r):
+def on_user_answer(event, r):
     """Record what the user picked, when the question is exactly one the engine asked for."""
-    response = data.get("tool_response")
-    answers = response.get("answers") if isinstance(response, dict) else None
-    if isinstance(answers, dict) and answers.get(approval_question(r)) == "Approve":
+    if event.answers.get(approval_question(r)) == "Approve":
         return approve_design(r)
-    if isinstance(answers, dict) and answers.get(logs_question(r)) == "Go on without logs":
+    if event.answers.get(logs_question(r)) == "Go on without logs":
         return skip_logs(r)
     return None
 
 
-def hook_user_command(data, r):
-    """Act on what the user typed after /factory. Claude Code sends this only for commands a person enters."""
-    text = (data.get("command_args") or "").strip()
-    if text == "approve":
-        return approve_design(r) if r else "There is no active factory run to approve."
-    if text == "skip-logs":
+def on_user_command(event, r):
+    """Act on what the user typed after /factory. Adapters send this only for commands a person enters."""
+    words = event.typed.lower().split()
+    if len(words) > 1 and words[0] in ("approve", "skip-logs"):
+        return (f"Nothing was recorded: `{words[0]}` counts only on its own. If the user wants changes, act on their words. "
+                f"Otherwise ask them to type `{tool.WORDS['command']} {words[0]}`.")
+    if words == ["approve"]:
+        return approve_design(r, typed=True) if r else "There is no active factory run to approve."
+    if words == ["skip-logs"]:
         return skip_logs(r) if r else "There is no active factory run."
-    if not text or text.split()[0] in COMMANDS:
+    if not words or words[0] in COMMANDS:
         return None
-    request = parse_request(text)
-    save(request_file(data.get("session_id")), {**request, "at": now()})
+    request = parse_request(event.typed)
+    save(request_file(event.session), {**request, "at": now()})
     note = f"The user chose mode `{request['mode']}`: {MODE_MEANS[request['mode']]}. `start` applies it."
     if request["flows"]:
         note += f" Personalised tests asked for: {', '.join(request['flows'])}."
@@ -1888,118 +1906,103 @@ def hook_user_command(data, r):
     return note
 
 
-def forges_user_choice(data):
-    """Whether a tool call would write what only a hook may record: the user's mode and approval."""
-    tool_input = data.get("tool_input") or {}
-    target = tool_input.get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else (
-        tool_input.get("file_path", "") if data.get("tool_name") in ("Edit", "Write", "NotebookEdit") else "")
-    return bool(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/(?:requests|guarded)\b", target))
+def unrecorded_result(agent, r):
+    """The command an agent still has to run before it may finish, or None."""
+    recorded, command = {
+        "factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
+        "factory-principal-engineer": (bool(r.design_review()), "record design-review PASS|FAIL"),
+        "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
+        "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
+        "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
+        "factory-memory": (memory_recorded(r), "record memory"),
+    }.get(agent, (True, None))
+    return None if recorded else command
 
 
-def checkouts():
-    """This folder and every other worktree of the same repo."""
-    git_folder, others = ROOT / ".git", []
-    if git_folder.is_file():  # a linked worktree or a submodule: "gitdir: <folder>"
-        git_folder = (ROOT / git_folder.read_text().partition("gitdir:")[2].strip()).resolve()
-        if git_folder.parent.name == "worktrees":
-            git_folder = git_folder.parent.parent
-            others.append(git_folder.parent)
-    others += [Path(file.read_text().strip()).parent for file in git_folder.glob("worktrees/*/gitdir")]
-    return [ROOT] + [folder.resolve() for folder in others if (folder / ".factory/factory.py").is_file()]
-
-
-def checkout_of(data):
+def checkout_of(event):
     """The checkout a hook call is about.
 
-    Claude Code may run the hooks of a worktree session from the main folder. The run is then found by
+    A coding tool may run the hooks of a worktree session from the main folder. The run is then found by
     its session, and before there is a run by the folder the session works in.
     """
-    known, working_in = checkouts(), Path(os.path.realpath(data.get("cwd") or ROOT))
+    known, working_in = checkouts(), Path(os.path.realpath(event.working_folder or ROOT))
     here = next((folder for folder in (working_in, *working_in.parents) if folder in known), ROOT)
     for folder in (here, *known):
         active = folder / ".factory/runs/ACTIVE"
         run_id = active.read_text().strip() if active.exists() else ""
         session = folder / ".factory/runs" / run_id / "session"
-        if run_id and session.exists() and session.read_text().strip() == data.get("session_id"):
+        if run_id and session.exists() and session.read_text().strip() == event.session:
             return folder
     return here
 
 
-def pass_to(folder, event, text):
+def pass_to(folder, event_name, text):
     """Let the engine of another checkout answer, since it wrote the run state there."""
-    done = subprocess.run([sys.executable, str(folder / ".factory/factory.py"), "hook", event], input=text, text=True,
+    done = subprocess.run([sys.executable, str(folder / ".factory/factory.py"), "hook", event_name], input=text, text=True,
                           capture_output=True, cwd=folder, env=dict(os.environ, FACTORY_HOOK_PASSED_ON="1"))
+    if event_name == "prompt" and done.returncode:  # an older engine there doesn't know this event
+        return
     sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)
     sys.exit(done.returncode)
 
 
-def note_guarded(data):
-    """Leave proof for `start` and `resume` that hooks are watching this session."""
-    command = (data.get("tool_input") or {}).get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else ""
-    if re.search(r"factory\.py[\"']?\s+(?:start|resume)\b", command) and not data.get("agent_id"):
-        write_atomic(GUARDED / request_file(data.get("session_id")).name, now())
-
-
-def deny(reason):
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                             "permissionDecisionReason": "[factory] " + reason}}))
-
-
 def cmd_hook(a):
     text = sys.stdin.read()
-    data = json.loads(text)
-    folder = ROOT if os.environ.get("FACTORY_HOOK_PASSED_ON") else checkout_of(data)
+    event = tool.read_event(a.event, text)
+    folder = ROOT if os.environ.get("FACTORY_HOOK_PASSED_ON") else checkout_of(event)
     if folder != ROOT:
         pass_to(folder, a.event, text)
-    if a.event == "pre" and forges_user_choice(data):
-        deny("hooks are called by Claude Code only; they carry the user's own choices.")
         return
-    if a.event == "pre":
-        note_guarded(data)
+    if event.kind == "before_tool" and guard.forges_user_choice(event):
+        print(tool.refuse_call(f"[factory] hooks are called by {tool.NAME} only; they carry the user's own choices."))
+        return
+    if event.kind == "before_tool" and guard.starts_run(event):
+        # proof for `start` and `resume`
+        save(GUARDED / request_file(event.session).name, {"at": now(), "transcript": event.transcript})
     try:
         r = Run() if active_id() else None
     except Refused as e:
-        hook_on_damaged_run(a, data, e)
+        on_damaged_run(event, e)
         return
-    ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
-    if a.event == "command":
+    answer = answer_hook(event, r)
+    if answer:
+        print(answer)
+
+
+def answer_hook(event, r):
+    """What to tell the coding tool, in its own format, or None."""
+    if event.kind == "user_command":
         try:
-            note = hook_user_command(data, r)
+            note = on_user_command(event, r)
         except Refused as e:
-            print(json.dumps({"decision": "block", "reason": f"[factory] {e}"}))
-            return
-        if note:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptExpansion", "additionalContext": "[factory] " + note}}))
-        return
+            return tool.hold(f"[factory] {e}")
+        return tool.add_note(event.kind, "[factory] " + note) if note else None
     # Another session in the same repo is left alone.
-    mine = bool(r) and (not r.s["session"] or r.s["session"] == data.get("session_id"))
-    if not (ours or mine):
-        return
-    if a.event == "pre":
-        why = judge_call(data, r)
-        if why:
-            deny(why)
-    elif a.event == "post" and mine and not ours:
-        note = hook_user_answer(data, r)
-        if note:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "[factory] " + note}}))
-    elif a.event == "stop" and mine:
-        busy = any(t.get("status") in ("running", "pending", "in_progress") for t in data.get("background_tasks") or [])
-        if not r.s["waiting"] and not busy:
-            print(json.dumps({"decision": "block", "reason": next_step(r) +
-                              "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input \"question\"` and ask."}))
-    elif a.event == "subagent-stop" and r and not data.get("stop_hook_active"):
-        who = data.get("agent_type", "")
-        need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
-                "factory-principal-engineer": (bool(r.design_review()), "record design-review PASS|FAIL"),
-                "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
-                "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
-                "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
-                "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory")}
-        if who in need and not need[who][0]:
-            print(json.dumps({"decision": "block", "reason": f"[factory] Your result isn't recorded. Finish, then run "
-                              f"`python3 .factory/factory.py {need[who][1]}`. If you can't, say exactly why."}))
+    mine = bool(r) and (not r.s["session"] or r.s["session"] == event.session)
+    if not (event.is_factory_agent or mine):
+        return None
+    if event.kind == "before_tool":
+        problem = guard.problem_with(event, r)
+        return tool.refuse_call("[factory] " + problem) if problem else None
+    if event.kind == "after_question" and mine and not event.is_factory_agent:
+        note = on_user_answer(event, r)
+        return tool.add_note(event.kind, "[factory] " + note) if note else None
+    if event.kind == "turn_start" and mine and not event.is_factory_agent and not event.typed.startswith("/"):
+        # Saves the main session a call to ask for it.
+        return tool.add_note(event.kind, next_step(r) + "\nIf the user just wrote something else, act on that first.")
+    if event.kind == "stop" and mine and not r.s["waiting"] and not event.busy:
+        return tool.hold(next_step(r) + "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input "
+                         "\"question\"` and ask.")
+    if event.kind == "agent_stop" and r and event.is_factory_agent:
+        # Not in state.json, because several agents can stop at once.
+        r.log("agent_done", agent=event.agent, id=event.agent_id, models=event.models, usage=tool.read_usage(event.transcript))
+    if event.kind == "agent_stop" and r and not event.held_before:
+        command = unrecorded_result(event.agent, r)
+        if command:
+            return tool.hold(f"[factory] Your result isn't recorded. Finish, then run `python3 .factory/factory.py {command}`. "
+                             "If you can't, say exactly why.")
+    return None
 
 
 # ---------------------------------------------------------------- entry
@@ -2016,6 +2019,13 @@ def main():
 
     reason = (["--reason"], {"required": True})
     add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
+    add("generate", cmd_generate, f"write the agents and the command for {tool.NAME} from their sources",
+        (["--keep"], {"action": "store_true", "help": "leave files alone that exist and differ"}))
+    add("rules-file", cmd_rules_file, "prepare the file for learned rules, or move them to another one",
+        (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
+    add("models", cmd_models, "show the model of each agent, or change it",
+        (["changes"], {"nargs": "*", "metavar": "NAME=MODEL", "help": "a tier or an agent; an empty model goes back to the default"}))
+    add("usage", cmd_usage, "show the tokens a run used", (["run"], {"nargs": "?", "help": "a run's id; default: the latest"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
@@ -2035,7 +2045,8 @@ def main():
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
     add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
-        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}))
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}),
+        (["--lesson"], {"default": "", "help": "verifier and judge: a mistake that a rule for this repo could prevent"}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
@@ -2045,7 +2056,7 @@ def main():
     add("finish", cmd_finish, "final gate and report")
     add("abort", cmd_abort, "stop the run, leave the code", reason,
         (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
-    add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "post", "command", "stop", "subagent-stop"]}))
+    add("hook", cmd_hook, f"called by {tool.NAME}", (["event"], {"choices": list(KINDS)}))
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:
         p.error(f"record {a.who} needs PASS or FAIL")
@@ -2053,7 +2064,7 @@ def main():
         p.error("only logs can be UNAVAILABLE")
     try:
         a.fn(a)
-    except (Refused, FlowProblem) as e:
+    except (Refused, FlowProblem, SourceProblem) as e:
         # In the pre hook, exit 2 blocks the call, so a broken run fails closed.
         print(f"factory: {e}", file=sys.stderr)
         sys.exit(1 if a.cmd != "hook" else 2 if a.event == "pre" else 0)

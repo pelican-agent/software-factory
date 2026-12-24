@@ -30,8 +30,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Factory commit
-      description: The commit of software-factory you attached from
+      label: Factory version
+      description: The release or commit of software-factory you attached from
     validations:
       required: true
   - type: input
