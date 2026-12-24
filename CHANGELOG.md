@@ -2,7 +2,7 @@
 
 Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-24
 
 ### Added
 
@@ -78,5 +78,6 @@ The first numbered release. Everything below came after the initial commit.
 - The guard for the factory's own files now looks at what a command writes to. It also catches deleting the whole folder, paths held in variables, and tools such as `perl -pi`, `ln` and `dd`.
 - Agents can't read stored database credentials, run database clients directly, or change data through a connector's SQL.
 
+[1.2.0]: https://github.com/pelican-agent/software-factory/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/pelican-agent/software-factory/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/pelican-agent/software-factory/releases/tag/v1.0.0
