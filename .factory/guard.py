@@ -5,12 +5,13 @@
 Works on events that mean the same in every coding tool. This is a guardrail and not a sandbox: shell
 commands are judged by their text.
 """
+import os
 import re
 import shlex
 from pathlib import Path
 
 from adapters import tool
-from paths import in_other_checkout, in_temp, owns, relative_to_root
+from paths import ROOT, in_kit, in_other_checkout, in_temp, owns, relative_to_root
 
 GIT_READ = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe",
             "cat-file", "merge-base", "rev-list", "shortlog", "for-each-ref", "check-ignore", "diff-tree",
@@ -150,7 +151,7 @@ def engine_command_problem(command, actor):
     for match in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", command):
         step = match.group(1) if match.group(1) != "record" else f"record {match.group(2)}"
         if step in STAGES and actor != STAGES[step]:
-            return f"only {STAGES[step]} may run `factory.py {step}`. Launch that agent."
+            return f"only {STAGES[step].replace('factory-', tool.WORDS['agent'])} may run `factory.py {step}`. Launch that agent."
         if step in CONDUCTOR and actor:
             return f"only the main session may run `factory.py {step}`. Report back instead."
         if step == "run-evals" and actor == "factory-worker":
@@ -176,7 +177,7 @@ def shell_problem(event):
         return problem
     if event.actor == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", command):
         return "workers don't see the evals; work from the task and the acceptance criteria."
-    protected = [path for path in written_paths(command) if FACTORY_FILE.search(path) or tool.OWN_FILES.search(path)]
+    protected = [path for path in written_paths(command) if FACTORY_FILE.search(path) or tool.OWN_FILES.search(path) or in_kit(path)]
     if protected:
         return f"the factory's own files can't be changed during a run: {', '.join(protected)}"
     return None
@@ -250,6 +251,53 @@ def starts_run(event):
         re.search(r"factory\.py[\"']?\s+(?:start|resume)\b", event.command))
 
 
+def engine_call(command):
+    """What a command passes to the engine, or None when it calls something else. The path may be written in several ways."""
+    program, script = shlex.split(tool.WORDS["engine"])
+    call = re.match(r"(\S+) +(\"[^\"$`]+\"|[^\s\"$`]+) +", command.strip())
+    if not call or call.group(1) != program or os.path.realpath(ROOT / call.group(2).strip('"')) != os.path.realpath(ROOT / script):
+        return None
+    return command.strip()[call.end():]
+
+
 def closes_damaged_run(event):
     """The one command that must work when the run's own files can't be read."""
-    return bool(re.fullmatch(r"python3 \.factory/factory\.py abort --force --reason (?:\"[^\"`$]*\"|'[^']*'|[\w-]+)", event.command.strip()))
+    return bool(re.fullmatch(r"abort --force --reason (?:\"[^\"`$]*\"|'[^']*'|[\w-]+)", engine_call(event.command) or ""))
+
+
+# Files that can change what runs on this machine. The user is asked about these.
+PERSONAL_SETTINGS = re.compile(r"(?:^|/)\.(?:git|claude|vscode|idea|husky|devcontainer|mcp\.json)(?:/|$)")
+
+
+def runs_only_the_engine(command):
+    """Whether a shell command is one call of the engine and nothing else."""
+    arguments = re.sub(r"\s+2>&1$", "", engine_call(command) or "")
+    if not arguments or re.search(r"[$`\n]", arguments):
+        return False
+    try:
+        words = list(shlex.shlex(arguments, posix=True, punctuation_chars=True))
+    except ValueError:
+        return False
+    return not any(re.fullmatch(r"[();<>|&]+", word) for word in words)
+
+
+def saved_file(command):
+    """The file a shell command saves literal text in, when it does nothing else. Coding tools can keep agents from
+    writing a report any other way."""
+    saves = re.fullmatch(r"cat\s*>\s*(\"[^\"$`]+\"|[\w./-]+)\s*<<\s*'(\w+)'\n(.*\n)?\2", command.strip(), re.S)
+    if not saves or f"\n{saves.group(2)}\n" in "\n" + (saves.group(3) or ""):  # the text ends earlier, and the rest would run
+        return None
+    return saves.group(1).strip('"')
+
+
+def needs_no_question(event, run):
+    """What an attached copy has pre-approved in the project's settings. A plugin can't bring those, so its hook says it."""
+    if event.only_planning:
+        return False
+    if event.action == "shell" and runs_only_the_engine(event.command):
+        return True
+    paths = event.paths if event.action == "edit" else [saved_file(event.command)] if event.action == "shell" else []
+    if run and paths and all(paths) and not any(edit_problem(event, path, run) for path in paths):
+        inside = [relative_to_root(path, event.working_folder) for path in paths]
+        return all(rel and not PERSONAL_SETTINGS.search(rel) for rel in inside)
+    return False

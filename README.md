@@ -30,7 +30,7 @@ You answer its questions once and approve the design. From there it runs on its 
 - **You decide how far it goes.** Investigate only, leave changes uncommitted, commit to a new branch, or push it.
 - **Specs that are hard to misread.** Requirements, designs, plans and reports follow the principles of ASD-STE100, simplified technical English.
 - **Your own API and database tests,** with optional log checks in Grafana, run only when you ask.
-- **Your own skills.** If you use one such as [ponytail](https://github.com/DietrichGebert/ponytail) or [caveman](https://github.com/JuliusBrussee/caveman), an agent can start with it. [How to set it](.factory/README.md).
+- **Your own skills.** If you use one such as [ponytail](https://github.com/DietrichGebert/ponytail) or [caveman](https://github.com/JuliusBrussee/caveman), an agent can start with it. This needs an attached copy. [How to set it](.factory/README.md).
 - **It learns.** Mistakes become short rules in your `CLAUDE.md` or `AGENTS.md`.
 - **Nothing to install** beyond Python's standard library.
 
@@ -58,21 +58,30 @@ Each run starts at least five agents, mostly on Opus, so it uses far more than a
 
 ## Install
 
+Install the plugin once, inside Claude Code, and use it in every repo:
+
+```text
+/plugin marketplace add rrvrs/software-factory
+/plugin install factory@software-factory
+```
+
+Then type `/factory:run` with your request in any repo. The first run finds your checks by itself. `/factory:run setup` is optional and fits the factory to a repo.
+
+The plugin adds nothing to a repo except a `.factory/` folder that git ignores. When there are any, learned rules and the list of your personalised tests go into `CLAUDE.md`.
+
+<details>
+<summary>Or attach a copy to one repo</summary>
+
+Choose this when a team wants the same version for everyone, checked in with the code.
+
 ```bash
 git clone https://github.com/rrvrs/software-factory.git
 software-factory/.factory/attach.sh "/path/to/your/repo"
 ```
 
-Open your repo in Claude Code and fit the factory to it, once:
+Open the repo in a new Claude Code session and run `/factory setup` once. The command is `/factory` here, without `:run`. Where a repo has its own copy, that copy is used and the plugin stays out of the way.
 
-```text
-/factory setup
-```
-
-Setup finds the commands that lint, test and build your repo, runs them once and shows you the result. It detects JavaScript, TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else it helps you list the commands.
-
-<details>
-<summary>What it adds to your repo</summary>
+It adds:
 
 - `.factory/`: the engine, your settings and the run folders
 - `.claude/agents/factory-*.md` and `.claude/skills/factory/`: the agents and the `/factory` command
@@ -83,7 +92,11 @@ Your existing settings and text are kept.
 
 </details>
 
+Setup finds the commands that lint, test and build your repo, runs them once and shows you the result. It detects JavaScript, TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else it helps you list the commands.
+
 ## Usage
+
+This page writes `/factory`. With the plugin, type `/factory:run` instead.
 
 ```text
 /factory add a --json flag to export
@@ -172,7 +185,7 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 
 `.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds.
 
-The agents that design, verify and grade run on `opus`, which is always the latest Opus. Workers use your session's model, and the rest use `sonnet`. To see or change that:
+The agents that design, verify and grade run on `opus`, which is always the latest Opus. Workers use your session's model, and the rest use `sonnet`. To see or change that, ask in a session where the factory is installed, or with an attached copy run:
 
 ```bash
 python3 .factory/factory.py models
@@ -189,7 +202,9 @@ The [reference](.factory/README.md) covers every setting, folders without git, w
 
 ## Updating and removing
 
-To update, pull this repo and run `attach.sh` on your project again. Your settings, runs and learned rules are kept, but edits to the agent files are overwritten. Finish or abort any active run first.
+**Plugin:** `/plugin` updates or removes it, for all your repos at once. Finish active runs first. What it kept for a repo is in that repo's `.factory` folder.
+
+**Attached copy:** to update, pull this repo and run `attach.sh` on your project again. Your settings, runs and learned rules are kept, but edits to the agent files are overwritten. Finish or abort any active run first.
 
 To remove it, delete `.factory`, `.claude/agents/factory-*` and `.claude/skills/factory`, then the hook entries that call `.factory/factory.py` in `.claude/settings.json`.
 

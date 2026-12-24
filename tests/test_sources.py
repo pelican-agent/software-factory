@@ -5,7 +5,7 @@ import re
 import sys
 import unittest
 
-from support import KIT, FactoryTest
+from support import KIT, FactoryTest, attached_only
 
 sys.path.insert(0, str(KIT / ".factory"))
 import guard  # noqa: E402
@@ -79,6 +79,7 @@ class ClaudeFiles(unittest.TestCase):
         self.assertIn("Request: $ARGUMENTS", text)
 
 
+@attached_only
 class Generating(FactoryTest):
     def test_attach_installs_generated_files(self):
         expected = dict([tool.agent_file(role, tool.MODELS[role.header["tier"]]) for role in read_roles(tool.WORDS)] +
