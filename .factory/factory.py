@@ -31,7 +31,7 @@ import guard
 from adapters import tool
 from adapters.event import KINDS
 from flows import FlowProblem, stop_group
-from paths import KIT, ROOT, checkouts, is_guest, overlap, owns
+from paths import KIT, ROOT, checkouts, is_guest, main_checkout, overlap, owns
 from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
                    split_at, split_rules)
 from sources import TIERS, SourceProblem, read_roles, read_skill
@@ -516,6 +516,7 @@ def cmd_models(a):
         current["models"] = {**others, **({tool.KEY: settings} if settings else {})}
         save(PROFILE, {key: value for key, value in current.items() if key != "models" or value})
         replace_generated(before)
+        keep_if_possible()
         for note in dict.fromkeys(filter(None, map(tool.model_note, changes.values()))):
             print("note: " + note)
     models, settings = agent_models(), model_settings()
@@ -669,11 +670,11 @@ def generate_plugin():
     print(f"{len(files)} plugin files written")
 
 
-def keep_out_of_git():
+def keep_out_of_git(folder=FDIR):
     """In a project without its own copy, nothing shows up in git until the team decides to share it."""
-    ignore = FDIR / ".gitignore"
-    if not PROFILE.exists() and not ignore.exists():
-        FDIR.mkdir(exist_ok=True)
+    ignore = folder / ".gitignore"
+    if not (folder / "profile.json").exists() and not ignore.exists():
+        folder.mkdir(exist_ok=True)
         ignore.write_text("# Nothing here is shared. To share the checks and personalised tests with your team, replace the\n"
                           "# last line with: runs/, snapshot.git/ and local.json, each on its own line.\n*\n", encoding="utf-8")
 
@@ -686,10 +687,49 @@ def prepare_project():
     known = next((folder / ".factory" for folder in checkouts()[1:] if (folder / ".factory/profile.json").exists()), None)
     if not known:
         return cmd_init(argparse.Namespace(force=False))
-    for path in (known / "profile.json", known / "local.json", *(known / "flows").glob("*.json")):
-        if path.exists():
-            write_atomic(FDIR / path.relative_to(known), path.read_text(encoding="utf-8"))
+    copy_settings(known, FDIR)
     print(f"took the factory's settings over from {known.parent}")
+
+
+def copy_settings(source, target):
+    for path in (source / "profile.json", source / "local.json", *(source / "flows").glob("*.json")):
+        if path.exists():
+            write_atomic(target / path.relative_to(source), path.read_text(encoding="utf-8"))
+
+
+def keep_settings(replace=True):
+    """Save the settings of a worktree in the repo's main folder, so that later worktrees have them too.
+
+    Returns what happened. A project with its own copy keeps them in git instead.
+    """
+    main = main_checkout() if is_guest() else None
+    if not main:
+        return "the settings are in this folder's .factory, where they stay"
+    target = main / ".factory"
+    if has_git() and git("ls-files", ".factory/profile.json"):
+        return "the settings are shared through git, so commit them on this branch"
+    if (target / "factory.py").exists():
+        return f"{main} has its own copy of the factory, so its settings were left alone"
+    if (target / "profile.json").exists() and not replace:
+        return f"{main} already has settings"
+    active = target / "runs/ACTIVE"
+    if active.exists() and active.read_text(encoding="utf-8").strip():
+        raise Refused(f"a run is active in {main}, and its settings can't change during it. Try again when it is finished")
+    keep_out_of_git(target)
+    copy_settings(FDIR, target)
+    return f"settings kept in {main}, for every worktree of this repo"
+
+
+def cmd_keep_settings(a):
+    print(keep_settings())
+
+
+def keep_if_possible():
+    """After a change that already counts in this worktree."""
+    try:
+        keep_settings()
+    except Refused as e:
+        print(f"note: changed in this worktree only. {e}")
 
 
 def cmd_init(a):
@@ -993,6 +1033,7 @@ def cmd_flow(a):
     if a.action == "sync":
         flows.load_databases(LOCAL)
         changed = sync_flow_section()
+        keep_if_possible()
         print(f"{len(known)} flows are valid; {rules_file()} " + ("updated" if changed else "already up to date"))
     elif a.action == "list":
         for name, flow in known.items():
@@ -1053,6 +1094,7 @@ def cmd_start(a):
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
     proof = check_guarded(a.session)
     prof = profile()
+    keep_settings(replace=False)  # setup may have been done before there was a way to keep it
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
     ships = mode in ("commit", "push")
@@ -2116,6 +2158,7 @@ def main():
         (["--plugin"], {"action": "store_true", "help": "write the plugin's files in the factory's own repo"}))
     add("rules-file", cmd_rules_file, "prepare the file for learned rules, or move them to another one",
         (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
+    add("keep-settings", cmd_keep_settings, "save a worktree's settings for the other worktrees of the repo")
     add("models", cmd_models, "show the model of each agent, or change it",
         (["changes"], {"nargs": "*", "metavar": "NAME=MODEL", "help": "a tier or an agent; an empty model goes back to the default"}))
     add("usage", cmd_usage, "show the tokens a run used", (["run"], {"nargs": "?", "help": "a run's id; default: the latest"}))

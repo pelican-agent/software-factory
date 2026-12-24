@@ -27,7 +27,7 @@ VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", 
 STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
           "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
           "run-flows": "factory-verifier", "record logs": "factory-log-checker", "record judge": "factory-judge", "record memory": "factory-memory"}
-CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init", "generate", "rules-file", "models"}
+CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init", "generate", "rules-file", "models", "keep-settings"}
 # Agents that write nothing but their own report.
 REPORT_FOLDERS = {"factory-log-checker": "log-check/", "factory-principal-engineer": "design-review/",
                   "factory-verifier": "verifier/", "factory-judge": "judge/"}

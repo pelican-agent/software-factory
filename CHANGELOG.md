@@ -6,7 +6,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
-- The factory is a Claude Code plugin: install it once and type `/factory` in any repo. `attach.sh` still works, and a repo's own copy goes before the plugin.
+- The factory is a Claude Code plugin: install it once and type `/factory` in any repo. `attach.sh` still works, and a repo's own copy goes before the plugin. Settings are kept in the repo's main folder, so they outlive the worktree where you ran setup.
 
 ### Changed
 
