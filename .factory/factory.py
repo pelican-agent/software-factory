@@ -6,7 +6,7 @@
 The agents do the thinking. This file does the parts that must not depend on an
 agent's word: who may write where, whether checks and evals really passed, and
 whether the code still matches what was verified. Standard library only,
-Python 3.14+. Which coding tool runs the agents is the business of `adapters`, and who
+Python 3.11+. Which coding tool runs the agents is the business of `adapters`, and who
 may do what is in `guard.py`. Run `python3 .factory/factory.py --help` for the commands.
 """
 import argparse
@@ -21,9 +21,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from check_python import require_python
+import check_python
 
-require_python(sys.version_info)
+if __name__ == "__main__":
+    check_python.use_recent_python(Path(__file__).resolve().parent / "runs/ACTIVE")
 
 import flows
 import guard

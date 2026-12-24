@@ -1,29 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
 """A run can't pass by changing its own rules, and damage to it stays inside it."""
-import contextlib
-import io
 import json
 import subprocess
 import sys
 import time
 import unittest
+import unittest.mock
 
-from support import KIT, FactoryTest
+from support import KIT, FactoryTest, attached_only
 
 sys.path.insert(0, str(KIT / ".factory"))
-from check_python import require_python  # noqa: E402
+import check_python  # noqa: E402
 
 
-class PythonVersion(unittest.TestCase):
-    def test_minimum_version(self):
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-            require_python((3, 13, 9))
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn("requires Python 3.14", stderr.getvalue())
-        require_python((3, 14, 0))
-        require_python((3, 15, 0))
+class PythonVersion(FactoryTest):
+    """`python3` can be too old, as on many Macs."""
+
+    def on_an_old_python(self, script, *args, stdin=None):
+        """Run a script as if this Python were 3.9 and no other were installed."""
+        pretend = ("import sys, runpy, check_python as c; sys.version_info = (3, 9, 6); c.recent_python = lambda: None; "
+                   "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        self.env["PYTHONPATH"] = str(KIT / ".factory")
+        return self.sh(sys.executable, "-c", pretend, str(script), *args, stdin=stdin, ok=False)
+
+    def test_a_newer_python_is_found(self):
+        folder = self.temp / "bin"
+        folder.mkdir()
+        for name, body in (("python3.12", f'exec "{sys.executable}" "$@"'), ("python3.13", "exit 127")):  # 3.13 is not active
+            (folder / name).write_text(f"#!/bin/sh\n{body}\n")
+            (folder / name).chmod(0o755)
+        with unittest.mock.patch.object(check_python, "USUAL_FOLDERS", ()), \
+                unittest.mock.patch.object(check_python.sys, "version_info", (3, 9, 6)), \
+                unittest.mock.patch.dict("os.environ", PATH=str(folder)):
+            found = check_python.recent_python()
+        self.assertEqual(found, str(folder / "python3.12") if sys.version_info >= check_python.MINIMUM else None)
+
+    def test_without_one_commands_say_what_to_do(self):
+        done = self.on_an_old_python(KIT / ".factory/factory.py", "status")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("needs Python 3.11 or later", done.stderr)
+
+    @attached_only
+    def test_without_one_hooks_only_stop_a_run_that_is_going(self):
+        engine = self.repo / ".factory/factory.py"
+        for event in ("pre", "stop", "prompt"):
+            done = self.on_an_old_python(engine, "hook", event, stdin="{}")
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""), event)
+        self.start()
+        self.assertEqual(self.on_an_old_python(engine, "hook", "pre", stdin="{}").returncode, 2)
+        self.assertEqual(self.on_an_old_python(engine, "hook", "stop", stdin="{}").returncode, 0)
 
 
 class FrozenRules(FactoryTest):

@@ -9,7 +9,7 @@ set -eu
 src=$(cd "$(dirname "$0")/.." && pwd -P)
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
 command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
-python3 "$src/.factory/check_python.py"
+python=$(python3 "$src/.factory/check_python.py") || exit 1
 [ $# -gt 0 ] || set -- .
 if [ $# -gt 1 ]; then
   for p in "$@"; do "$0" "$p"; done
@@ -21,7 +21,7 @@ if [ -n "$top" ] && [ "$top" != "$(cd "$HOME" && pwd -P)" ]; then
   dst=$top
 else
   # Not a git repo. If the folder only wraps one project, use that project.
-  dst=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$src/.factory" "$dst" <<'PY'
+  dst=$(PYTHONDONTWRITEBYTECODE=1 "$python" - "$src/.factory" "$dst" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -42,9 +42,9 @@ if [ "$src" != "$dst" ]; then
 else
   keep=--keep  # agent files the user has edited stay as they are
 fi
-python3 "$dst/.factory/factory.py" init
-python3 "$dst/.factory/factory.py" generate $keep
-python3 - "$dst" <<'PY'
+"$python" "$dst/.factory/factory.py" init
+"$python" "$dst/.factory/factory.py" generate $keep
+"$python" - "$dst" <<'PY'
 import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
@@ -74,7 +74,7 @@ for rule in ["Bash(python3 .factory/factory.py *)"] + [f"Bash({c['run']})" for c
         allow.append(rule)
 path.write_text(json.dumps(cfg, indent=2) + "\n")
 PY
-python3 "$dst/.factory/factory.py" rules-file
+"$python" "$dst/.factory/factory.py" rules-file
 echo "attached to $dst"
 [ -e "$dst/.git" ] || echo "note: no git here. The factory keeps its own baseline, but run git init before you commit or push."
 echo "next: open that folder in Claude Code and run /factory setup, then /factory <what to build>"

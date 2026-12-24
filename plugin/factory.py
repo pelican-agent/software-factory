@@ -15,6 +15,10 @@ from pathlib import Path
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT / ".factory"))
 
+import check_python  # noqa: E402
+
+if __name__ == "__main__":
+    check_python.use_recent_python()  # without one, no run can have started
 import paths  # noqa: E402
 from adapters import tool  # noqa: E402
 

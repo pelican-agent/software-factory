@@ -127,6 +127,7 @@ class Generating(FactoryTest):
         self.start()
         sources = [path.relative_to(self.repo).as_posix() for path in sorted((self.repo / ".factory").rglob("*.md")) if "runs" not in path.parts]
         self.assertIn(".factory/writing.md", sources)
+        sources += [".factory/check_python.py", *(f".factory/{path.name}" for path in (self.repo / ".factory").glob("*.py"))]
         for source in sources:
             if source == ".factory/README.md":  # documentation, it instructs nobody
                 continue

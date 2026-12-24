@@ -10,7 +10,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Changed
 
-- Software Factory now requires Python 3.14 or later. If `python3` points to an older version, the installer stops before it changes your project.
+- The factory needs Python 3.11 or later, because 3.9 and 3.10 no longer get security fixes. If `python3` is older, it looks for a newer one by itself. If there is none, the installer stops before it changes your project.
 - Requirements, designs, plans and reports follow writing rules based on ASD-STE100, simplified technical English: short active sentences, one word for one thing, exact numbers. They are in `.factory/writing.md`.
 
 ### Fixed
