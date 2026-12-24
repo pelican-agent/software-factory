@@ -1,6 +1,6 @@
 # Version 2.0: one factory, several coding agents
 
-Status: **proposal**, nothing is built yet. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
+Status: **in progress**, step 1 is built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
 
 ## Goal
 
@@ -58,7 +58,9 @@ Codex also protects `.git` from writes in its own sandbox. That is stronger than
 .factory/
   factory.py            state, gates, commands          (no tool names)
   guard.py              who may do what                 (no tool names)
+  paths.py              worktrees and file patterns     (no tool names)
   flows.py              unchanged
+  adapters/event.py     the neutral event
   adapters/claude.py    Claude Code <-> neutral events, and its installer
   adapters/codex.py     Codex CLI   <-> neutral events, and its installer
   roles/*.md            one source for each agent's instructions
@@ -69,12 +71,12 @@ Codex also protects `.git` from writes in its own sandbox. That is stronger than
 
 | Field | Values |
 |---|---|
-| `event` | `before_tool`, `user_command`, `user_answer`, `stop`, `agent_stop` |
+| `kind` | `before_tool`, `after_question`, `user_command`, `stop`, `agent_stop` |
 | `session`, `agent` | `agent` is empty for the main session |
-| `action` | `shell`, `read`, `edit`, `connector`, `question`, `other` |
+| `action` | `shell`, `read`, `search`, `edit`, `connector`, `question`, `display`, `other` |
 | `command`, `paths`, `inputs` | what the action works on; `edit` can name several files |
 
-An action the adapter can't classify is refused for factory agents during a run. A guard that doesn't understand a call must not wave it through.
+An action the adapter can't classify is refused for factory agents during a run. A guard that doesn't understand a call must not wave it through. This comes with step 4; until then `other` is allowed, as in 1.x.
 
 **Role files.** The instructions stay as they are. The header becomes neutral, for example `effort: high`, `tier: strong`, `access: report-only`, and each adapter maps it to models and permissions. The generated files say where they come from.
 
@@ -199,9 +201,9 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 
 | # | Step | Done when |
 |---|---|---|
-| 0a | **Prove today's version.** One real run in Claude Code | Done 2026-12-24: passed without repairs. It exposed the worktree bug (fixed) and wrong blocks (pull request open). |
+| 0a | **Prove today's version.** One real run in Claude Code | Done 2026-12-24: passed without repairs. It exposed the worktree bug and wrong blocks, both fixed. |
 | 0b | **Prove Codex can work.** A small throwaway probe | The six points above, and agent identity in `PreToolUse`, are answered with recorded hook data. If identity is missing, stop and revisit option B. |
-| 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | All existing tests pass unchanged; no tool names left in `factory.py` and `guard.py`, checked by a test |
+| 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | Built: existing tests pass unchanged, a test keeps tool names out, and 84,097 recorded answers match. `CLAUDE.md` is still named until step 3. |
 | 2 | **One source for roles and the skill,** Claude files generated from it | The generated files give the same instructions as today's |
 | 3 | **Rules file setting and typed approval** | Tests cover both file layouts and both ways to approve |
 | 3a | **Model tiers** in the role files and `profile.json` | The report names the model each agent used; tests cover a missing model |
