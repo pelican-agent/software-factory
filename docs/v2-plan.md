@@ -46,7 +46,7 @@ Codex also protects `.git` from writes in its own sandbox. That is stronger than
 | **Next tools** | Easy if hooks identify the agent, otherwise not possible | Works with almost any tool | Works with any tool |
 | **Cost** | Moderate | High | Low |
 
-**Recommendation: A.** It keeps what makes the factory worth using, reuses the tested engine and leaves Claude Code users unaffected. C gives up the point of the project. B is the right answer for tools whose hooks can't tell agents apart, so the adapter boundary is drawn to allow it later, but nothing is built for it now.
+**Decision: A** (agreed 2026-12-24). It keeps what makes the factory worth using, reuses the tested engine and leaves Claude Code users unaffected. C gives up the point of the project. B is the right answer for tools whose hooks can't tell agents apart, so the adapter boundary is drawn to allow it later, but nothing is built for it now.
 
 **What we give up:** Cursor and Gemini CLI. Their documented hook data doesn't say which agent is acting, so "workers can't read the evals" can't be enforced there with A.
 
@@ -127,11 +127,14 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 
 GitHub Copilot CLI looks like the easiest third tool: its docs say hooks can block calls and are told which subagent is acting. Cursor and Gemini CLI would need option B.
 
-## Decisions needed
+## Decisions
 
-1. Is option A right, knowing it leaves out Cursor and Gemini CLI for now?
-2. Who can run Codex CLI for steps 0 and 6? It needs an account; nothing here has been tried in Codex yet.
-3. Should today's version be tagged `v1.0.0` first, so users have a stable version to stay on?
+**Made:** option A, for Claude Code and Codex CLI. Cursor and Gemini CLI are left out of 2.0 (2026-12-24).
+
+**Still needed:**
+
+1. Who can run Codex CLI for steps 0 and 6? It needs an account; nothing here has been tried in Codex yet.
+2. Should today's version be tagged `v1.0.0` first, so users have a stable version to stay on?
 
 [hooks]: https://developers.openai.com/codex/hooks
 [schema]: https://github.com/openai/codex/blob/main/codex-rs/hooks/schema/generated/pre-tool-use.command.input.schema.json
