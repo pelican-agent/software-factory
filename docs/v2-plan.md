@@ -102,9 +102,12 @@ It is 2.0 and not 1.x because the installed files and the place to customise age
 
 Each is its own pull request into `feature/v2.0`, and `main` stays releasable throughout.
 
+**On hold: everything that needs Codex** (0b, 4, the Codex part of 5, and 6), because nobody on the project has access yet. Steps 0a and 1 to 3 go ahead without it: the split is also useful for option B, should 0b fail. 2.0 is not released before it has run in Codex.
+
 | # | Step | Done when |
 |---|---|---|
-| 0 | **Prove it first.** One real run of today's version in Claude Code, and a small throwaway probe in Codex | The six points above, and agent identity in `PreToolUse`, are answered with recorded hook data. If identity is missing, stop and revisit option B. |
+| 0a | **Prove today's version.** One real run in Claude Code | The run finishes, and what it got wrong is fixed or filed |
+| 0b | **Prove Codex can work.** A small throwaway probe | The six points above, and agent identity in `PreToolUse`, are answered with recorded hook data. If identity is missing, stop and revisit option B. |
 | 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | All existing tests pass unchanged; no tool names left in `factory.py` and `guard.py`, checked by a test |
 | 2 | **One source for roles and the skill,** Claude files generated from it | The generated files give the same instructions as today's |
 | 3 | **Rules file setting and typed approval** | Tests cover both file layouts and both ways to approve |
@@ -119,7 +122,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | Risk | What we do |
 |---|---|
 | Hook formats change between versions | Record the tested versions, keep sample data in the tests, refuse what can't be classified |
-| Agent identity is optional in the Codex schema and undocumented | Step 0 settles it before anything is built |
+| Agent identity is optional in the Codex schema and undocumented | Step 0b settles it before the adapter is built |
 | The prompts were tuned for Claude models | Judge by real runs in step 6; allow small per-tool additions, not copies |
 | The split breaks Claude Code users | Step 1 changes no behaviour and is merged first |
 
@@ -133,7 +136,7 @@ GitHub Copilot CLI looks like the easiest third tool: its docs say hooks can blo
 
 **Still needed:**
 
-1. Who can run Codex CLI for steps 0 and 6? It needs an account; nothing here has been tried in Codex yet.
+1. Who can run Codex CLI for steps 0b and 6? It needs a paid ChatGPT plan or an API key, or a volunteer who has one. Nothing here has been tried in Codex yet.
 2. Should today's version be tagged `v1.0.0` first, so users have a stable version to stay on?
 
 [hooks]: https://developers.openai.com/codex/hooks
