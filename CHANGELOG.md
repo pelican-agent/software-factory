@@ -1,0 +1,39 @@
+# Changelog
+
+Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no numbered releases yet.
+
+## Unreleased
+
+### Added
+
+- Design approval: the factory compares options, and nothing is built until you approve the design. A principal engineer agent reviews risky ones first.
+- Modes: `--read-only`, `--commit` and `--push`. The default still leaves changes uncommitted.
+- Personalised API and database tests with `--flows`, and Grafana log checks with `--logs`. Both run only when you ask.
+- `abort --force` closes a run whose own files are damaged.
+- Contributing guide, security policy, code of conduct, and issue and pull request templates.
+
+### Changed
+
+- Workers follow explicit standards for simplicity, naming and docstrings.
+- Acceptance criteria and checks are frozen during a run, together with the evals.
+- A report counts only for the code it names.
+- Existing projects need `attach.sh` run again to get the new hooks and agents.
+
+### Fixed
+
+- The desktop app's progress list works during a run.
+- Agents are no longer blocked for writing a report that mentions a blocked command, for using a copy of a factory file, or for `git archive`.
+- In the desktop app, a run in a worktree session ignored `--commit` and `--push`, couldn't record your design approval, and ran without its guards. Hooks now find the run in whichever worktree it is.
+- `start` and `resume` refuse to run when the hooks aren't active, for example in a folder that isn't trusted.
+- A file changed outside every task no longer slips through a pass.
+- A damaged run no longer blocks other sessions in the same repo.
+- Commands started by a check or eval no longer keep running afterwards.
+
+### Security
+
+- The guard for the factory's own files now looks at what a command writes to. It also catches deleting the whole folder, paths held in variables, and tools such as `perl -pi`, `ln` and `dd`.
+- Agents can't read stored database credentials, run database clients directly, or change data through a connector's SQL.
+
+## 2026-12-24
+
+- Initial release.

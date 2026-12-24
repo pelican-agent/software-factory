@@ -28,6 +28,7 @@ FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
 ACTIVE = RUNS / "ACTIVE"
 REQUESTS = RUNS / "requests"  # what the user typed after /factory, per session; written by a hook only
+GUARDED = RUNS / "guarded"  # sessions whose hooks saw them start or resume a run; written by a hook only
 PROFILE = FDIR / "profile.json"
 CLAUDE_MD = ROOT / "CLAUDE.md"
 RULES_START = "<!-- factory:rules:start -->"
@@ -580,6 +581,16 @@ def request_file(session):
     return REQUESTS / (re.sub(r"[^\w-]", "_", session or "none") + ".json")
 
 
+def check_guarded(session):
+    """Refuse to run where no hook is watching: every rule about who may do what would silently be off."""
+    seen = GUARDED / request_file(session).name
+    if not session or not seen.exists():
+        raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
+                      "not trusted, the factory was attached after this session began, or `--session` is missing or wrong. "
+                      "Tell the user to trust the folder and open a new session in it.")
+    seen.unlink()
+
+
 def choose_mode(asked, request):
     """The user's typed option sets the limit. An agent may go lower than that, never higher."""
     allowed = request.get("mode", "local")
@@ -790,6 +801,7 @@ def flow_report(r):
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
+    check_guarded(a.session)
     prof = profile()
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
@@ -1328,6 +1340,8 @@ def cmd_wait(a):
 
 def cmd_resume(a):
     r = Run()
+    if a.session:
+        check_guarded(a.session)
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
@@ -1597,7 +1611,9 @@ def cmd_status(a):
 
 GIT_READ = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe",
             "cat-file", "merge-base", "rev-list", "shortlog", "for-each-ref", "check-ignore", "diff-tree",
-            "diff-index", "name-rev", "show-ref", "whatchanged", "version", "--version", "help"}
+            "diff-index", "name-rev", "show-ref", "whatchanged", "archive", "version", "--version", "help"}
+# Tools of the desktop app that only draw its progress list and next-step box.
+APP_DISPLAY_TOOLS = {"mcp__ccd_turn__update_plan", "mcp__ccd_turn__wrap_up"}
 SHIP = re.compile(
     r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:publish|version|unpublish|deprecate)\b|\bgh\s+(?:pr|release|repo|workflow|api|issue)\b"
     r"(?!\s+(?:view|list|status|diff|checks)\b)|\b(?:docker|podman)\s+push\b|\bterraform\s+(?:apply|destroy|import)\b"
@@ -1623,7 +1639,7 @@ def git_problem(cmd):
     for m in GIT.finditer(cmd):
         sub, rest = m.group(2), m.group(3).strip()
         if sub in GIT_READ:
-            if re.search(r"(?:^|\s)(?:--output\b|-O\b)", rest):
+            if re.search(r"(?:^|\s)(?:--output\b|-O\b)", rest) or (sub == "archive" and re.search(r"(?:^|\s)-o", rest)):
                 return "git " + sub + " --output"
             continue
         if sub == "branch" and re.fullmatch(r"(?:--show-current|-a|-r|-v+|--list.*)?", rest):
@@ -1660,6 +1676,70 @@ SQL_WRITE = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|mer
                        r"(?:drop|alter|create)\s+(?:table|schema|database|index|view|role|user|function)|grant\s+\w+\s+on)\b", re.I)
 
 
+REPORT_FILE = re.compile(r">{1,2}\s*[\"']?([^\s\"';|&<>]+\.(?:md|json|jsonl|txt|csv))\b")
+HEREDOC = re.compile(r"<<(-?)\s*([\"']?)(\w+)\2")
+
+
+def without_report_text(command):
+    """The command without text it only saves with `cat > report.md <<END`, which isn't run.
+
+    Anything that could run the text keeps it: a pipe, a script file, a file used again in the same
+    command, or shell substitution inside the text.
+    """
+    kept, lines = [], command.split("\n")
+    while lines:
+        line = lines.pop(0)
+        kept.append(line)
+        start, target = HEREDOC.search(line), REPORT_FILE.search(line)
+        if not start or not target or line.count("<<") > 1 or "|" in line or not re.search(r"(?:^|[;&]\s*)cat\b[^;&]*$", line[:start.start()]):
+            continue
+        strip_tabs, quote, end = start.groups()
+        length = next((i for i, text in enumerate(lines) if (text.lstrip("\t") if strip_tabs else text) == end), None)
+        if length is None:
+            continue
+        text, after = "\n".join(lines[:length]), "\n".join(kept[:-1] + lines[length + 1:])
+        if (quote or not re.search(r"\$\(|`", text)) and Path(target.group(1)).name not in after:
+            lines = lines[length + 1:]
+    return "\n".join(kept)
+
+
+# The engine, its settings and run state, and what Claude Code loads: agents, skills and hooks.
+FACTORY_FILE = re.compile(
+    r"(?:^|/)\.factory(?:/(?:\*+|factory\.py|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh|runs(?:/(?:\*+|ACTIVE|(?:requests|guarded)(?:/.*)?)?)?)?)?$"
+    r"|(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills)[^/]*(?:/.*)?)?)?$"
+    r"|^(?:\$\{?\w+\}?/)?state\.json$|\.factory/runs/.*state\.json$")
+CHANGES_ALL_ARGUMENTS = {"rm", "mv", "rmdir", "unlink", "truncate", "chmod", "chown", "touch", "tee", "shred", "dd"}
+CHANGES_LAST_ARGUMENT = {"cp", "ln", "install", "rsync"}
+
+
+def written_paths(command):
+    """The paths a shell command names as something it changes, as far as its text shows."""
+    for name, value in re.findall(r"(?:^|[\s;&])(\w+)=(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)", command):
+        command = re.sub(rf"\$\{{{name}\}}|\${name}\b", lambda _: value.strip("\"'"), command)
+    command = re.sub(r"\$\((?:pwd|git rev-parse --show-toplevel)\)|`pwd`", ".", command)
+    paths = re.findall(r">{1,2}\|?\s*[\"']?([^\s\"';|&<>()]+)", command)
+    for part in re.split(r"[;\n|&(){}`]+", command):
+        try:
+            words = shlex.split(part)
+        except ValueError:  # a quote that spans a separator
+            words = part.replace("'", " ").replace('"', " ").split()
+        while words and (words[0] in ("sudo", "env", "xargs", "command", "then", "do", "else") or re.match(r"\w+=", words[0])):
+            words.pop(0)
+        if not words:
+            continue
+        program, arguments = Path(words[0]).name, [word for word in words[1:] if not word.startswith("-")]
+        if program in CHANGES_ALL_ARGUMENTS or (
+                program in ("sed", "perl", "ruby") and any(re.match(r"-\w*i|--in-place", word) for word in words[1:])):
+            paths += [word.partition("of=")[2] or word for word in arguments]
+        elif program in CHANGES_LAST_ARGUMENT:
+            paths += arguments[-1:]
+        elif program == "find" and re.search(r"-delete\b|-exec\s+rm\b", part):
+            paths += arguments[:1]
+        elif program in ("sh", "bash", "zsh", "eval"):
+            paths += written_paths(" ".join(arguments))
+    return paths
+
+
 def writes_sql(inputs):
     """Whether a connector call carries SQL that changes data, whatever the tool is called."""
     return any(isinstance(value, str) and SQL_WRITE.search(value) for value in inputs.values())
@@ -1672,6 +1752,8 @@ def judge_call(data, r):
     cwd = data.get("cwd")
     rundir = (r.rel + "/") if r else None
 
+    if tool in APP_DISPLAY_TOOLS:
+        return None
     if tool.startswith("mcp__"):
         if not mcp_reads(tool):
             return (f"{tool} may change something outside this repo. During a factory run connectors are read-only. "
@@ -1681,7 +1763,7 @@ def judge_call(data, r):
         return None
 
     if tool in ("Bash", "PowerShell"):
-        cmd = inp.get("command", "")
+        cmd = without_report_text(inp.get("command", ""))
         g = git_problem(cmd)
         if g:
             return (f"`{g}` is off during a factory run. Leave the changes in the working tree: the user takes it from "
@@ -1703,9 +1785,9 @@ def judge_call(data, r):
                 return "workers don't see or run the evals; work from the task and the acceptance criteria."
         if who == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", cmd):
             return "workers don't see the evals; work from the task and the acceptance criteria."
-        if (re.search(r"\.factory/(?:factory\.py|flows|local\.json|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
-                and re.search(r"(?:^|[^<>=0-9-])>{1,2}\s*\S*(?:\.factory|\.claude|state\.json)|\btee\b|\bsed\s+-i|\b(?:rm|mv|cp|truncate|chmod)\s", cmd)):
-            return "the factory's own files can't be changed during a run."
+        protected = [path for path in written_paths(cmd) if FACTORY_FILE.search(path)]
+        if protected:
+            return f"the factory's own files can't be changed during a run: {', '.join(protected)}"
         return None
 
     if tool == "AskUserQuestion":
@@ -1724,7 +1806,9 @@ def judge_call(data, r):
 
     if tool in ("Edit", "Write", "NotebookEdit"):
         if rel is None:
-            return None if in_temp(path) else f"{path} is outside this repo."
+            target = Path(os.path.realpath(Path(path).expanduser()))
+            other_checkout = any(folder in target.parents for folder in checkouts())
+            return None if in_temp(path) and not other_checkout else f"{path} is outside this run's folder."
         if not r:
             return "there is no active factory run, so factory agents can't write."
         sub = rel[len(rundir):] if rel.startswith(rundir) else None
@@ -1809,7 +1893,52 @@ def forges_user_choice(data):
     tool_input = data.get("tool_input") or {}
     target = tool_input.get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else (
         tool_input.get("file_path", "") if data.get("tool_name") in ("Edit", "Write", "NotebookEdit") else "")
-    return bool(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/requests\b", target))
+    return bool(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/(?:requests|guarded)\b", target))
+
+
+def checkouts():
+    """This folder and every other worktree of the same repo."""
+    git_folder, others = ROOT / ".git", []
+    if git_folder.is_file():  # a linked worktree or a submodule: "gitdir: <folder>"
+        git_folder = (ROOT / git_folder.read_text().partition("gitdir:")[2].strip()).resolve()
+        if git_folder.parent.name == "worktrees":
+            git_folder = git_folder.parent.parent
+            others.append(git_folder.parent)
+    others += [Path(file.read_text().strip()).parent for file in git_folder.glob("worktrees/*/gitdir")]
+    return [ROOT] + [folder.resolve() for folder in others if (folder / ".factory/factory.py").is_file()]
+
+
+def checkout_of(data):
+    """The checkout a hook call is about.
+
+    Claude Code may run the hooks of a worktree session from the main folder. The run is then found by
+    its session, and before there is a run by the folder the session works in.
+    """
+    known, working_in = checkouts(), Path(os.path.realpath(data.get("cwd") or ROOT))
+    here = next((folder for folder in (working_in, *working_in.parents) if folder in known), ROOT)
+    for folder in (here, *known):
+        active = folder / ".factory/runs/ACTIVE"
+        run_id = active.read_text().strip() if active.exists() else ""
+        session = folder / ".factory/runs" / run_id / "session"
+        if run_id and session.exists() and session.read_text().strip() == data.get("session_id"):
+            return folder
+    return here
+
+
+def pass_to(folder, event, text):
+    """Let the engine of another checkout answer, since it wrote the run state there."""
+    done = subprocess.run([sys.executable, str(folder / ".factory/factory.py"), "hook", event], input=text, text=True,
+                          capture_output=True, cwd=folder, env=dict(os.environ, FACTORY_HOOK_PASSED_ON="1"))
+    sys.stdout.write(done.stdout)
+    sys.stderr.write(done.stderr)
+    sys.exit(done.returncode)
+
+
+def note_guarded(data):
+    """Leave proof for `start` and `resume` that hooks are watching this session."""
+    command = (data.get("tool_input") or {}).get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else ""
+    if re.search(r"factory\.py[\"']?\s+(?:start|resume)\b", command) and not data.get("agent_id"):
+        write_atomic(GUARDED / request_file(data.get("session_id")).name, now())
 
 
 def deny(reason):
@@ -1818,10 +1947,16 @@ def deny(reason):
 
 
 def cmd_hook(a):
-    data = json.load(sys.stdin)
+    text = sys.stdin.read()
+    data = json.loads(text)
+    folder = ROOT if os.environ.get("FACTORY_HOOK_PASSED_ON") else checkout_of(data)
+    if folder != ROOT:
+        pass_to(folder, a.event, text)
     if a.event == "pre" and forges_user_choice(data):
         deny("hooks are called by Claude Code only; they carry the user's own choices.")
         return
+    if a.event == "pre":
+        note_guarded(data)
     try:
         r = Run() if active_id() else None
     except Refused as e:

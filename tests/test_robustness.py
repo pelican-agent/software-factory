@@ -115,6 +115,52 @@ class Guards(FactoryTest):
                 self.assertTrue(self.allowed("Bash", agent="factory-worker", command=command))
         self.assertFalse(self.allowed("Read", agent="factory-verifier", file_path="~/.pgpass"))
 
+    def commands(self, allowed, *commands):
+        for command in commands:
+            with self.subTest(command):
+                self.assertEqual(self.allowed("Bash", agent="factory-verifier", command=command), allowed)
+
+    def test_factory_files_cannot_be_changed(self):
+        self.commands(
+            False, "echo {} > .factory/profile.json", "echo {} >> '.factory/profile.json'", "rm .factory/factory.py",
+            "cd src; rm -rf ../.factory", "rm -rf .factory/", "rm -rf .factory/runs", "rm -rf .factory/*", "rm -rf .claude",
+            "true && cp /tmp/x .factory/flows.py", "mv .factory/profile.json /tmp/x", "sed -i '' s/a/b/ .factory/profile.json",
+            "perl -pi -e s/a/b/ .claude/settings.json", "echo x | tee .claude/agents/factory-judge.md", "truncate -s 0 .factory/local.json",
+            "F=.factory/profile.json; echo {} > $F", 'R="$PWD/.factory/runs/x"; echo {} > "${R}/state.json"', "echo {} > $D/state.json",
+            "cd .factory/runs/x && echo {} > state.json", "echo x > .factory/runs/ACTIVE", "ln -sf /tmp/x .factory/factory.py",
+            "sh <<'E'\nrm .factory/profile.json\nE", "cat <<'E' | sh\nrm .factory/profile.json\nE",
+            "cat > .factory/profile.json <<'E'\n{}\nE", "echo x >| .factory/profile.json", "dd if=/tmp/x of=.factory/profile.json",
+            'bash -c "rm .factory/profile.json"', "eval 'echo {} > .factory/profile.json'", 'echo {} > "$(pwd)/.factory/profile.json"',
+            "find .factory -delete", "find .factory/runs -name '*.json' -exec rm {} +")
+
+    def test_reports_can_be_written_from_the_shell(self):
+        run = ".factory/runs/20261224-1-x"
+        self.commands(
+            True, f"cat > {run}/verifier/report.md <<'E'\nRan `python3 .factory/factory.py checks`, then `git commit` was refused.\n"
+            "Also `rm .factory/profile.json`, `npm publish` and `psql -l`.\nE",
+            f'cat > {run}/design.json <<E\n{{"files": [".claude/settings.json"], "risks": ["git push"]}}\nE',
+            f"R=$PWD/{run}; sed -i '' s/a/b/ $R/verifier/drive.py; python3 .factory/factory.py checks",
+            "cd /tmp/proto; cp good.py app.py; cd - && python3 .factory/factory.py next", "cp .factory/profile.json /tmp/copy.json",
+            "python3 .factory/factory.py checks 2>&1 | tee /tmp/out.txt", "echo {} > src/state.json", "rm -rf /tmp/x; cat .factory/profile.json",
+            "grep -c x .factory/factory.py > /tmp/count",
+            "find .factory/runs -name '*.md' -exec cat {} +", "bash -n .factory/attach.sh")
+
+    def test_text_does_not_hide_a_command(self):
+        report = "cat > r.md <<'E'\nall good\nE\n"
+        self.commands(False, report + "git commit -m x", report + "rm .factory/profile.json",
+                      "cat > x.sh <<'E'\ngit commit -m x\nE\nsh x.sh", "cat > r.md <<E\n$(git push)\nE", "cat > r.md <<E\n`git push`\nE",
+                      "cat > r.md <<'E' && git push\ntext\nE", "cat <<'E' > r.md | sh\ngit push\nE")
+
+    def test_git_archive_reads_but_does_not_write_files(self):
+        self.commands(True, "git archive HEAD src | tar -x -C /tmp/old")
+        self.commands(False, "git archive -o out.tar HEAD", "git archive --output=out.tar HEAD", "git archive -oout.tar HEAD")
+
+    def test_the_apps_progress_list_is_not_a_connector(self):
+        self.assertTrue(self.allowed("mcp__ccd_turn__update_plan", advance=True))
+        self.assertTrue(self.allowed("mcp__ccd_turn__wrap_up", recap="done"))
+        for tool in ("mcp__ccd_session__start_session", "mcp__ccd_pr__set_auto_merge", "mcp__other__update_plan", "mcp__x__ccd_turn__delete"):
+            self.assertFalse(self.allowed(tool), tool)
+
     def test_connector_sql(self):
         self.assertFalse(self.allowed("mcp__pg__query", sql="DELETE FROM users"))
         self.assertFalse(self.allowed("mcp__pg__query", sql="with x as (update users set a=1 returning *) select * from x"))
