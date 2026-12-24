@@ -34,7 +34,7 @@ fi
 if [ "$src" != "$dst" ]; then
   if [ -s "$dst/.factory/runs/ACTIVE" ]; then echo "a factory run is active in $dst; finish or abort it first" >&2; exit 1; fi
   mkdir -p "$dst/.factory" "$dst/.claude/agents" "$dst/.claude/skills/factory"
-  cp "$src/.factory/factory.py" "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$dst/.factory/"
+  cp "$src/.factory/factory.py" "$src/.factory/flows.py" "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$dst/.factory/"
   cp "$src"/.claude/agents/factory-*.md "$dst/.claude/agents/"
   cp "$src/.claude/skills/factory/SKILL.md" "$dst/.claude/skills/factory/"
 fi
@@ -49,7 +49,9 @@ cfg = json.loads(path.read_text()) if path.exists() else {}
 run = 'f="$CLAUDE_PROJECT_DIR/.factory/factory.py"; [ -f "$f" ] || exit 0; exec python3 "$f" hook '
 hooks = cfg.setdefault("hooks", {})
 for event, arg, matcher, timeout in (
-    ("PreToolUse", "pre", "^(Bash|PowerShell|Read|Grep|Glob|Edit|Write|NotebookEdit)$|^mcp__", 20),
+    ("PreToolUse", "pre", "^(Bash|PowerShell|Read|Grep|Glob|Edit|Write|NotebookEdit|AskUserQuestion)$|^mcp__", 20),
+    ("PostToolUse", "post", "^AskUserQuestion$", 20),
+    ("UserPromptExpansion", "command", "^factory$", 20),
     ("Stop", "stop", None, 30),
     ("SubagentStop", "subagent-stop", "^factory-", 30)):
     keep = [g for g in hooks.get(event, []) if ".factory/factory.py" not in json.dumps(g)]
@@ -71,7 +73,7 @@ if "<!-- factory:rules:start -->" not in text:
     line = f"Read {docs[0]} before changing code.\n\n" if docs and not md.exists() else ""
     text = text.rstrip() + "\n\n" + line + """## Engineering rules
 
-- Always run the verifier before committing. During a factory run only the user commits.
+- Always run the verifier before committing. During a factory run no agent commits; the engine does, only if the user chose it.
 - Never skip an eval, edge cases least of all, and never weaken a test or eval to make it pass.
 
 ### Learned from past factory runs

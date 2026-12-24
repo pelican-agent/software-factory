@@ -15,21 +15,45 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import flows
+from flows import FlowProblem, stop_group
+
 ROOT = Path(__file__).resolve().parents[1]
 FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
 ACTIVE = RUNS / "ACTIVE"
+REQUESTS = RUNS / "requests"  # what the user typed after /factory, per session; written by a hook only
 PROFILE = FDIR / "profile.json"
 CLAUDE_MD = ROOT / "CLAUDE.md"
 RULES_START = "<!-- factory:rules:start -->"
 RULES_END = "<!-- factory:rules:end -->"
+FLOWS = FDIR / "flows"
+LOCAL = FDIR / "local.json"  # hosts and users on this machine; ignored by git
+FLOWS_START = "<!-- factory:flows:start -->"
+FLOWS_END = "<!-- factory:flows:end -->"
+# How far a run may go, from least to most.
+MODES = ("read-only", "local", "commit", "push")
+MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes stay uncommitted",
+              "commit": "verified code is committed to a new branch",
+              "push": "verified code is committed to a new branch and pushed"}
+TICKET = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+|https?://\S+")
+COMMANDS = ("setup", "approve", "skip-logs", "status", "resume", "abort")  # words after /factory that don't describe work
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
+TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
+# What makes a design worth a principal engineer's time before the user sees it.
+REVIEW_TRIGGERS = {
+    "data_migration": "database schema or data migration",
+    "shared_interface": "public API or shared interface change",
+    "new_dependency_or_layer": "new dependency, service or architectural layer",
+    "security": "authentication, security or tenant isolation",
+    "close_or_irreversible": "options are close, or hard to reverse later",
+    "user_requested": "the user asked for it",
+}
 # Factory bookkeeping, never part of the code being verified.
 EXCLUDE = (".factory", ".claude", "CLAUDE.md")
 SNAPSHOT = FDIR / "snapshot.git"
@@ -59,9 +83,49 @@ def load(path, default=None):
         raise Refused(f"{path} is not valid JSON: {e}")
 
 
+def write_atomic(path, text):
+    """A crash or a parallel reader sees the old file or the new one, never half of it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
 def save(path, data):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_atomic(path, json.dumps(data, indent=2) + "\n")
+
+
+def load_records(path, key):
+    """The list under `key`, checked to hold objects, so a malformed file is refused and not a crash."""
+    data = load(path, {})
+    records = data.get(key, []) if isinstance(data, dict) else None
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise Refused(f'{path} must look like {{"{key}": [{{...}}, ...]}}')
+    for record in records:
+        if not isinstance(record.get("id", ""), str):
+            raise Refused(f"{path}: `id` {record['id']!r} must be a string")
+        for field in ("files", "covers", "depends_on"):
+            value = record.get(field, [])
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise Refused(f"{path}: `{field}` of {record.get('id')} must be a list of strings")
+        if not isinstance(record.get("timeout", 1), (int, float)):
+            raise Refused(f"{path}: `timeout` of {record.get('id')} must be a number of seconds")
+    return records
+
+
+def digest(*paths):
+    """Hash of file contents; a missing file counts as such."""
+    h = hashlib.sha256()
+    for path in map(Path, paths):
+        h.update(path.name.encode() + b"\0" + (path.read_bytes() if path.exists() else b"missing") + b"\0")
+    return h.hexdigest()
 
 
 def has_git():
@@ -113,19 +177,21 @@ def changed_files():
     return sorted(f for f in out if f and not excluded(f) and not owns(skip, f))
 
 
+def file_state(rel):
+    """What a file is right now: link target, or executable bit and content, or gone."""
+    p = ROOT / rel
+    if p.is_symlink():
+        return "L" + os.readlink(p)
+    if p.is_file():
+        return ("X" if os.access(p, os.X_OK) else "F") + hashlib.sha256(p.read_bytes()).hexdigest()
+    return "D"
+
+
 def fingerprint():
     """Hash of every change against HEAD. Any later edit changes it."""
     h = hashlib.sha256(git("rev-parse", "HEAD"))
     for rel in changed_files():
-        p = ROOT / rel
-        h.update(rel.encode() + b"\0")
-        if p.is_symlink():
-            h.update(b"L" + os.readlink(p).encode())
-        elif p.is_file():
-            h.update(b"X" if os.access(p, os.X_OK) else b"F")
-            h.update(hashlib.sha256(p.read_bytes()).digest())
-        else:
-            h.update(b"D")
+        h.update(rel.encode() + b"\0" + file_state(rel).encode() + b"\0")
     return h.hexdigest()[:16]
 
 
@@ -157,13 +223,16 @@ class Run:
             f.write(json.dumps({"at": now(), "event": event, **kw}) + "\n")
 
     def plan(self):
-        return load(self.dir / "plan.json", {}) or {}
+        plan = load(self.dir / "plan.json", {}) or {}
+        if not isinstance(plan, dict):
+            raise Refused(f"{self.rel}/plan.json must be an object")
+        return plan
 
     def evals(self):
-        return (load(self.dir / "evals.json", {}) or {}).get("evals", [])
+        return load_records(self.dir / "evals.json", "evals")
 
     def tasks(self):
-        return self.plan().get("tasks", [])
+        return load_records(self.dir / "plan.json", "tasks")
 
     def status(self, tid):
         return self.s["tasks"].get(tid, "todo")
@@ -187,11 +256,109 @@ class Run:
                 h.update(str(p.relative_to(self.dir)).encode() + b"\0" + p.read_bytes())
         return h.hexdigest()
 
+    @property
+    def mode(self):
+        return self.s.get("mode", "local")
+
+    def check_builds(self):
+        if self.mode == "read-only":
+            raise Refused("this run is read-only: nothing is designed, planned or built. Run `factory.py next`.")
+
+    def check_unchanged(self):
+        """Hooks can't see every way a command writes files, so a read-only run is also checked by its result."""
+        if fingerprint() != self.s["start_fingerprint"]:
+            raise Refused("this run is read-only, but the code changed since it started. Look at "
+                          "`factory.py diff --names`. Tell the user; don't undo anything that may be theirs.")
+
     def check_untouched(self):
         cur = refs_state()
+        if self.s.get("shipping") and cur != self.s["baseline"]:
+            raise Refused(f"the run was interrupted while committing to {self.s['shipping']}. Tell the user to look at that "
+                          "branch, then close the run with `abort`.")
         if cur != self.s["baseline"]:
-            raise Refused("git HEAD, branch, or refs moved since the run started. The factory never "
+            raise Refused("git HEAD, branch, or refs moved since the run started. No agent "
                           "commits. Tell the user; do not try to undo it.")
+
+    def design_hash(self):
+        """Approval covers the requirements too: the same design for a different ask is a different decision."""
+        return digest(self.dir / "requirements.md", self.dir / "design.json")[:12]
+
+    def design_review(self):
+        """The principal engineer's review, only if it was of the design as it is now."""
+        review = self.s["design"]["review"]
+        return review if review and review["design"] == self.design_hash() else None
+
+    def design_review_due(self):
+        design = load_design(self)
+        return bool(design.get("review_triggers") or self.s["design"]["review_requested"]) and not self.design_review()
+
+    def design_checked(self):
+        return self.s["design"]["checked"] == self.design_hash()
+
+    def design_approved(self):
+        return self.s["design"]["approved"] == self.design_hash()
+
+    def check_design_approved(self):
+        if not self.design_approved():
+            raise Refused("the user has not approved the design as it is now. Run `factory.py next`.")
+
+    def unowned_changes(self):
+        """Files changed in this run that no task owns, however the change was made."""
+        allowed = [g for t in self.tasks() for g in t.get("files", [])]
+        before = self.s.get("dirty_state", {})
+        return [f for f in changed_files() if not owns(allowed, f) and before.get(f) != file_state(f)]
+
+    def check_frozen(self):
+        """Refuse when the rules of this run were changed while it was being judged by them."""
+        if PROFILE.exists() and digest(PROFILE) != self.s.get("profile_hash", digest(PROFILE)):
+            raise Refused(".factory/profile.json changed during the run, so its checks can't be trusted. "
+                          "Restore it, or abort and start again with the new checks.")
+        if self.s.get("requirements_hash") not in (None, digest(self.dir / "requirements.md")):
+            raise Refused("requirements.md changed after the plan was accepted. Restore it. If the user wants "
+                          "something different, abort and start a run for that.")
+        requested = self.s.get("flows")
+        if requested and requested["names"] and requested["hash"] != flows_digest(requested["names"]):
+            raise Refused("a requested flow or .factory/local.json changed during the run. Restore it, or tell the user.")
+        self.check_evals_frozen()
+
+    def flow_results(self):
+        """Results of the requested flows, only if they ran on the code as it is right now."""
+        done = self.s["flows"]["done"]
+        return done["results"] if done and done["fingerprint"] == fingerprint() else None
+
+    def check_flows(self):
+        """In a read-only run a failing flow is a finding to report, so it only has to have run."""
+        if not self.s["flows"]["names"]:
+            return
+        results = self.flow_results()
+        if results is None:
+            raise Refused("the user asked for personalised tests. Run `factory.py run-flows` on the current code first")
+        failed = [result["name"] for result in results if not result["pass"]]
+        if failed and self.mode != "read-only":
+            raise Refused("PASS refused, these personalised tests fail: " + ", ".join(failed))
+
+    def request_ids(self):
+        return {result["name"]: result["request_id"] for result in (self.s["flows"]["done"] or {}).get("results", [])}
+
+    def log_record(self):
+        """The log check, only if it was about the latest run of the flows on the current code."""
+        record = (self.s["logs"] or {}).get("record")
+        return record if record and record["request_ids"] == self.request_ids() and self.flow_results() else None
+
+    def logs_due(self):
+        """What is still needed for logs the user asked for: `check`, `ask`, or None."""
+        if not self.s["logs"] or self.s["logs"]["skipped"]:
+            return None
+        record = self.log_record()
+        if not record:
+            return "check"
+        return "ask" if record["verdict"] == "UNAVAILABLE" else None
+
+    def check_logs(self):
+        if self.logs_due():
+            raise Refused("the user asked for a log check and it is not settled. Run `factory.py next`.")
+        if self.mode != "read-only" and (self.log_record() or {}).get("verdict") == "FAIL":
+            raise Refused("PASS refused, the log check failed")
 
     def check_evals_frozen(self):
         if self.s.get("evals_hash") and self.evals_hash() != self.s["evals_hash"]:
@@ -216,9 +383,9 @@ def run_cmd(cmd, timeout, log):
         try:
             code = p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
             code = "timeout"
+        finally:
+            stop_group(p)
     return code, round((dt.datetime.now() - start).total_seconds(), 1)
 
 
@@ -373,37 +540,309 @@ def detect(base, langs, checks, seen):
         add("test", "dotnet test", 1200)
 
 
+def parse_request(text):
+    """Split what the user typed after /factory into options and the work itself.
+
+    Options count only in front, or behind a lone ticket key or link, so that a request *about* a
+    `--push` flag is never taken for permission to push. Raises Refused for unclear options.
+    """
+    words, modes, flow_names, logs = text.split(), set(), [], False
+
+    def take_options():
+        nonlocal logs
+        while words and words[0].startswith("--"):
+            option, _, value = words.pop(0)[2:].partition("=")
+            if option in MODES:
+                modes.add(option)
+            elif option == "logs":
+                logs = True
+            elif option == "flows":
+                value = value or (words.pop(0) if words and not words[0].startswith("--") else "")
+                if not value:
+                    raise Refused("--flows needs names, such as `--flows create-order,refund`, or `--flows all`.")
+                flow_names.extend(name for name in value.split(",") if name)
+            else:
+                raise Refused(f"unknown option --{option}. Options go before the request: --read-only, --commit, --push, "
+                              "--flows <names>, --logs.")
+
+    take_options()
+    if len(words) > 1 and TICKET.fullmatch(words[0]) and words[1].startswith("--"):
+        ticket = words.pop(0)
+        take_options()
+        words.insert(0, ticket)
+    if len(modes) > 1:
+        raise Refused("choose one of --read-only, --commit and --push.")
+    return {"mode": modes.pop() if modes else "local", "flows": flow_names, "logs": logs,
+            "ignored": [word for word in words if word.startswith("--") and word[2:] in (*MODES, "flows", "logs")]}
+
+
+def request_file(session):
+    return REQUESTS / (re.sub(r"[^\w-]", "_", session or "none") + ".json")
+
+
+def choose_mode(asked, request):
+    """The user's typed option sets the limit. An agent may go lower than that, never higher."""
+    allowed = request.get("mode", "local")
+    if asked and MODES.index(asked) > MODES.index(allowed):
+        raise Refused(f"only the user can choose `{asked}`, by typing `/factory --{asked} <request>`. "
+                      f"This run may go as far as `{allowed}`.")
+    return asked or allowed
+
+
+def push_remote():
+    """The remote of the current branch, else origin, else the only one."""
+    names = git("remote").decode().split()
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").decode().strip()
+    tracked = git("config", "--get", f"branch.{branch}.remote", ok=(0, 1)).decode().strip()
+    for name in (tracked, "origin"):
+        if name in names:
+            return name
+    if len(names) == 1:
+        return names[0]
+    raise Refused("--push needs a git remote, and " + ("there is none." if not names else "it is unclear which one to use: "
+                  + ", ".join(names) + ".") + " Tell the user, or start with `--mode local`.")
+
+
+# ---------------------------------------------------------------- personalised tests
+
+def flows_digest(names):
+    return digest(LOCAL, *(FLOWS / f"{name}.json" for name in names))
+
+
+def available_flows():
+    return sorted(path.stem for path in FLOWS.glob("*.json"))
+
+
+def choose_flows(names, mode):
+    """The requested flows, checked so that a run doesn't discover hours later that one can't work."""
+    if not names:
+        return []
+    known, databases = flows.load_flows(FLOWS), flows.load_databases(LOCAL)
+    names = sorted(known) if "all" in names else list(dict.fromkeys(names))
+    unknown = [name for name in names if name not in known]
+    if unknown or not names:
+        raise Refused(f"no flow called {', '.join(unknown) or 'anything'}. Available: {', '.join(known) or 'none; `/factory setup` adds them'}")
+    for name in names:
+        if mode == "read-only" and known[name]["writes"]:
+            raise Refused(f"flow {name} changes data, so it can't be part of a read-only run. Ask the user whether to leave it out.")
+        for step in known[name]["steps"]:
+            if "db" in step:
+                flows.database_for(step["db"], databases)
+    return names
+
+
+def choose_logs(names):
+    """The requested flows whose logs can be checked. Refuses when that would check nothing."""
+    known = flows.load_flows(FLOWS) if names else {}
+    with_logs = [name for name in names if known[name].get("logs")]
+    if not with_logs:
+        raise Refused("a log check follows personalised tests, so it needs `--flows` with a flow that has `logs`. "
+                      + (f"None of {', '.join(names)} has it; `/factory setup` can add it." if names else ""))
+    return with_logs
+
+
+def record_logs(r, verdict):
+    results = r.flow_results()
+    if not r.s["logs"]:
+        raise Refused("the user did not ask for a log check in this run")
+    if not results:
+        raise Refused("the personalised tests have not run on the current code, so there are no logs to check yet")
+    require_current_report(r, "log-check", "Code", fingerprint())
+    found = {entry.get("name"): entry for entry in load_records(r.dir / "log-check" / "result.json", "flows")}
+    problems = []
+    for name in r.s["logs"]["names"] if verdict == "PASS" else []:
+        entry = found.get(name, {})
+        lines = [line for line in entry.get("lines") or [] if isinstance(line, str)]
+        logs = flows.load_flows(FLOWS)[name]["logs"]
+        problems += [f"{name}: {problem}" for problem in flows.missing_from_logs(logs, r.request_ids()[name], lines)]
+    if problems:
+        raise Refused("PASS refused:\n  - " + "\n  - ".join(problems))
+    r.s["logs"]["record"] = {"verdict": verdict, "request_ids": r.request_ids(), "at": now()}
+    r.save()
+    r.log("verdict", who="logs", verdict=verdict)
+    print(f"logs: {verdict} recorded")
+
+
+def skip_logs(r):
+    """Called by hooks only, on the user's own choice. Returns what to tell Claude."""
+    if r.logs_due() != "ask":
+        return "There is no unavailable log check to skip."
+    r.s["logs"]["skipped"], r.s["waiting"] = True, None
+    r.save()
+    r.log("logs_skipped")
+    return "The user chose to go on without the logs. The report will say they were not verified. Run `factory.py next`."
+
+
+def logs_question(r):
+    return f"The logs can't be checked. Go on without them? [run {r.id}]"
+
+
+def log_report(r):
+    if not r.s.get("logs"):
+        return []
+    record = r.log_record()
+    verdict = "NOT VERIFIED, logs were unavailable and you chose to go on" if r.s["logs"]["skipped"] else (
+        "NOT VERIFIED" if not record or record["verdict"] == "UNAVAILABLE" else record["verdict"].lower() if record["verdict"] == "PASS"
+        else "FAIL")
+    return ["", f"Logs of {', '.join(r.s['logs']['names'])}: {verdict}. Looked up by an agent; the lines are in {r.rel}/log-check/"]
+
+
+def flow_section():
+    """The part of CLAUDE.md that remembers the flows. It names databases by label only, since the file is shared."""
+    lines = []
+    for name, flow in flows.load_flows(FLOWS).items():
+        databases = sorted({step["db"] for step in flow["steps"] if "db" in step})
+        facts = ([f"database: {', '.join(databases)}"] if databases else []) + ["writes data" if flow["writes"] else "reads only"]
+        lines += [f"- `{name}`: {flow['description']} ({'; '.join(facts)})", f"  Run: `python3 .factory/factory.py flow run {name}`"]
+    if not lines:
+        return ""
+    return "\n".join([FLOWS_START, "### Personalised tests", "",
+                      "Run these only when the user asks. Never run them on your own. Defined in `.factory/flows/`; "
+                      "`/factory setup` adds or changes them.", "", *lines, FLOWS_END])
+
+
+def sync_flow_section():
+    """Make CLAUDE.md match the flow files. Returns whether it changed."""
+    old = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else ""
+    if (old.count(FLOWS_START), old.count(FLOWS_END)) not in ((0, 0), (1, 1)) or old.find(FLOWS_START) > old.find(FLOWS_END):
+        raise Refused(f"CLAUDE.md must hold {FLOWS_START} and {FLOWS_END} once each, in that order, or not at all")
+    section = flow_section()
+    if FLOWS_START in old:
+        before, _, rest = old.partition(FLOWS_START)
+        after = rest.partition(FLOWS_END)[2]
+        new = before + section + after if section else before.rstrip() + "\n" + after.lstrip("\n")
+    else:
+        new = old.rstrip() + "\n\n" + section + "\n" if section else old
+    if new != old:
+        CLAUDE_MD.write_text(new, encoding="utf-8")
+    return new != old
+
+
+def cmd_flow(a):
+    """Outside a run: look after the flows, or run some because the user asked."""
+    if a.action in ("run", "sync") and active_id():
+        raise Refused("a factory run is active. Its requested flows run with `run-flows`, and flows can't change during it.")
+    if a.action == "databases":
+        for host, port, database, user in flows.known_databases():
+            print(f"host={host} port={port} database={database} user={user}")
+        if flows.password_file_problem():
+            print("warning: " + flows.password_file_problem())
+        return
+    known = flows.load_flows(FLOWS)
+    if a.action == "sync":
+        flows.load_databases(LOCAL)
+        changed = sync_flow_section()
+        print(f"{len(known)} flows are valid; CLAUDE.md " + ("updated" if changed else "already up to date"))
+    elif a.action == "list":
+        for name, flow in known.items():
+            print(f"{name}: {flow['description']}")
+        if not known:
+            print("no flows yet; `/factory setup` adds them")
+    else:
+        if not a.names:
+            raise Refused("name the flows to run, or `all`")
+        results = run_flows(choose_flows(a.names, "local"), RUNS / "flow-logs")
+        if not all(result["pass"] for result in results):
+            sys.exit(1)
+
+
+def run_flows(names, log_folder):
+    known, databases = flows.load_flows(FLOWS), flows.load_databases(LOCAL)
+    results = [flows.run_flow(known[name], databases, ROOT, log_folder) for name in names]
+    for result in results:
+        if not result["tests_this_code"]:
+            print(f"note: {result['name']} called a service that was already running at {result['base_url']}, "
+                  "which may not be this code")
+    return results
+
+
+def cmd_run_flows(a):
+    r = Run()
+    r.check_frozen()
+    if not r.s["flows"]["names"]:
+        raise Refused("the user did not ask for personalised tests in this run, so none may run")
+    before = fingerprint()
+    results = run_flows(r.s["flows"]["names"], r.dir / "logs")
+    if fingerprint() != before:
+        raise Refused("running the flows changed source files, so their result doesn't count. Report it.")
+    r.s["flows"]["done"] = {"fingerprint": before, "at": now(), "results": results}
+    r.save()
+    r.log("flows", failed=[result["name"] for result in results if not result["pass"]])
+    print(f"Code: {before}")
+
+
+def flow_report(r):
+    """Say plainly what the personalised tests do and don't prove, also when they weren't asked for."""
+    asked = r.s.get("flows") or {"names": [], "done": None}
+    if not asked["names"]:
+        available = available_flows()
+        return ["", "## Personalised tests", "", f"Available, not requested: {', '.join(available)}"] if available else []
+    results = {result["name"]: result for result in (asked["done"] or {}).get("results", [])}
+    lines = ["", "## Personalised tests", ""]
+    for name in asked["names"]:
+        result = results.get(name)
+        lines.append(f"- {name}: " + ("not run" if not result else "pass" if result["pass"] else f"FAIL, {result['problem']}"))
+        if result and not result["tests_this_code"]:
+            lines.append(f"  - Ran against the service already running at {result['base_url']}. It does not prove this change works.")
+    return lines + log_report(r)
+
+
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
     prof = profile()
+    request = load(request_file(a.session), {})
+    mode = choose_mode(a.mode, request)
+    ships = mode in ("commit", "push")
+    if ships and not has_git():
+        raise Refused(f"--{mode} needs a git repository. Tell the user, or start with `--mode local`.")
+    remote = push_remote() if mode == "push" else None
+    flow_names = choose_flows([*request.get("flows", []), *a.flows.split(",")] if a.flows else request.get("flows", []), mode)
+    log_names = choose_logs(flow_names) if a.logs or request.get("logs") else []
+    if mode != "read-only":
+        try:
+            sync_flow_section()
+        except FlowProblem as e:  # a broken flow nobody asked for must not stop the work
+            print(f"note: CLAUDE.md was not updated. {e}")
     if not has_git():
         take_snapshot()
     base = refs_state()
     dirty = changed_files()
-    if dirty and not a.allow_dirty:
+    if dirty and ships:
+        raise Refused(f"--{mode} needs a clean working tree, so that only this run's work is committed. Changed now:\n  "
+                      + "\n  ".join(dirty[:30]) + "\nAsk the user to commit or stash these first, or start with `--mode local`.")
+    if dirty and not a.allow_dirty and mode != "read-only":
         raise Refused("the working tree already has uncommitted changes:\n  " + "\n  ".join(dirty[:30]) +
                       "\nThe factory would mix its work with them. Ask the user whether to commit or stash "
                       "them first, or to go on anyway (`--allow-dirty`).")
     slug = re.sub(r"[^a-z0-9]+", "-", a.title.lower()).strip("-")[:40] or "run"
     rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + slug
     d = RUNS / rid
-    for sub in ("evals", "verifier", "judge", "memory", "logs"):
+    for sub in ("design-review", "evals", "verifier", "log-check", "judge", "memory", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     (d / "CLAUDE.md.before").write_text(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
     save(d / "state.json", {
-        "id": rid, "title": a.title, "session": a.session or "", "started": now(), "phase": "intake",
+        "id": rid, "title": a.title, "mode": mode, "remote": remote, "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
-        "dirty_at_start": dirty, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
+        "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
+        "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
+        "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
+        "logs": {"names": log_names, "record": None, "skipped": False} if log_names else None,
+        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
-    ACTIVE.write_text(rid)
-    Run().log("start", title=a.title)
-    print(f"run {rid} started. Files go in .factory/runs/{rid}/")
+    write_atomic(d / "session", a.session or "")
+    write_atomic(ACTIVE, rid)
+    request_file(a.session).unlink(missing_ok=True)
+    Run().log("start", title=a.title, mode=mode)
+    print(f"run {rid} started. Mode {mode}: {MODE_MEANS[mode]}. Files go in .factory/runs/{rid}/")
+    if flow_names:
+        print(f"Personalised tests in this run: {', '.join(flow_names)}")
     print(next_step(Run()))
 
 
 def cmd_checks(a):
     prof, r = profile(), Run()
+    r.check_frozen()
     before, results = fingerprint(), []
     for c in prof["checks"]:
         log = r.dir / "logs" / f"check-{re.sub(r'[^A-Za-z0-9]+', '-', c['name'])}.log"
@@ -419,7 +858,7 @@ def cmd_checks(a):
     res = {"fingerprint": fingerprint(), "at": now(), "results": results}
     if a.baseline:
         bad = [c["name"] for c in results if not c["pass"]]
-        if bad and not a.accept_failing:
+        if bad and not a.accept_failing and r.mode != "read-only":
             raise Refused("these checks fail before any work: " + ", ".join(bad) + ". Usually the environment is wrong "
                           "(tool version, missing install). Read the output, then ask the user whether to fix it or go on. "
                           "Only if they choose to go on, use `checks --baseline --accept-failing`; those checks then "
@@ -430,6 +869,7 @@ def cmd_checks(a):
     else:
         r.s["checks"] = res
     r.save()
+    print(f"Code: {res['fingerprint']}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
 
 
@@ -466,7 +906,7 @@ def cmd_run_evals(a):
     r = Run()
     if not r.s["plan_ok"]:
         raise Refused("the plan and evals are not accepted yet")
-    r.check_evals_frozen()
+    r.check_frozen()
     res = execute_evals(r, f"r{r.s['round']}")
     for e in res["results"]:
         print(f"{'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}")
@@ -479,6 +919,7 @@ def cmd_run_evals(a):
     rub = [e["id"] for e in r.evals() if e.get("type") == "rubric"]
     if rub:
         print("Rubric evals to grade by reading and running the code: " + ", ".join(rub))
+    print(f"Code: {res['fingerprint']}")
     r.log("evals", failed=[e["id"] for e in res["results"] if not e["pass"]])
 
 
@@ -487,8 +928,129 @@ def criteria(r):
     return re.findall(r"^\s*[-*]\s*\**(AC\d+)\b", p.read_text(), re.M) if p.exists() else []
 
 
+def load_design(r):
+    design = load(r.dir / "design.json", {})
+    if not isinstance(design, dict):
+        raise Refused(f"{r.rel}/design.json must be an object")
+    return design
+
+
+def design_problems(design):
+    problems = [f"design.json needs `{key}`" for key in ("problem", "recommended", "reason", "contracts", "test_approach")
+                if not (isinstance(design.get(key), str) and design[key].strip())]
+    for key in ("files", "risks", "review_triggers"):
+        if not isinstance(design.get(key), list) or not all(isinstance(item, str) for item in design[key]):
+            problems.append(f"design.json needs `{key}` as a list of strings")
+    options = design.get("options")
+    if not isinstance(options, list) or not options or not all(isinstance(option, dict) for option in options):
+        return problems + ["design.json needs `options`, a list of the realistic designs"]
+    for option in options:
+        tradeoffs = option.get("tradeoffs")
+        missing = [key for key in TRADEOFFS if not (isinstance(tradeoffs, dict) and tradeoffs.get(key))]
+        if not option.get("name") or not option.get("summary") or missing:
+            problems.append(f"option {option.get('name')!r} needs a name, a summary and tradeoffs for {', '.join(TRADEOFFS)}")
+    if design.get("recommended") not in [option.get("name") for option in options]:
+        problems.append("`recommended` must be the name of one of the options")
+    if len(options) == 1 and not design.get("single_option_reason"):
+        problems.append("with one option, say in `single_option_reason` why no other is realistic")
+    unknown = [trigger for trigger in design.get("review_triggers") or [] if trigger not in REVIEW_TRIGGERS]
+    if unknown:
+        problems.append(f"unknown review_triggers {unknown}; use {', '.join(REVIEW_TRIGGERS)}")
+    return problems
+
+
+def approval_question(r):
+    """The exact words the approval hook looks for, tied to this version of the design."""
+    return f"Approve this design? [design {r.design_hash()}]"
+
+
+def design_page(r):
+    """What the user approves, built from design.json so nothing is left out or added on the way."""
+    design, review = load_design(r), r.design_review()
+    lines = [f"# Design: {r.s['title']}", "", design["problem"], "", "## Options"]
+    for option in design["options"]:
+        lines += ["", f"### {option['name']}" + (" (recommended)" if option["name"] == design["recommended"] else ""),
+                  "", option["summary"], ""]
+        lines += [f"- **{key.replace('_', ' ').capitalize()}:** {value}" for key, value in option["tradeoffs"].items()]
+    if len(design["options"]) == 1:
+        lines += ["", f"Only one realistic option: {design['single_option_reason']}"]
+    lines += ["", "## Why this one", "", design["reason"], "", "## Shared interfaces", "", design["contracts"],
+              "", "## Files", ""] + [f"- `{path}`" for path in design["files"]]
+    lines += ["", "## Risks", ""] + ([f"- {risk}" for risk in design["risks"]] or ["None named"])
+    lines += ["", "## How it will be tested", "", design["test_approach"], "", "## Principal engineer review", ""]
+    triggers = "; ".join(REVIEW_TRIGGERS[trigger] for trigger in design["review_triggers"]) or "you asked for it"
+    if not review:
+        lines += ["Not run: nothing in the design called for it. You can ask for one."]
+    elif review["verdict"] == "PASS":
+        lines += [f"Passed. Reason for the review: {triggers}."]
+    else:
+        report = (r.dir / "design-review" / "report.md").read_text(encoding="utf-8")
+        lines += ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
+                  re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_design_ok(a):
+    r = Run()
+    r.check_builds()
+    problems = design_problems(load_design(r))
+    if not criteria(r):
+        problems.append("requirements.md has no acceptance criteria yet")
+    if problems:
+        raise Refused("design rejected:\n  - " + "\n  - ".join(problems))
+    state, last_review = r.s["design"], r.s["design"]["review"]
+    if last_review and last_review["verdict"] == "FAIL" and last_review["design"] == state["checked"]:
+        state["sent_back"] += 1
+    state["checked"] = r.design_hash()
+    r.save()
+    r.log("design_ok", design=state["checked"], triggers=load_design(r)["review_triggers"])
+    print(f"design accepted for approval: {state['checked']}")
+
+
+def cmd_design(a):
+    r = Run()
+    if not r.design_checked():
+        raise Refused("there is no checked design yet. Run `factory.py next`.")
+    page = design_page(r)
+    write_atomic(r.dir / "design.md", page)
+    print(page)
+    print(f"Also in {r.rel}/design.md")
+
+
+def cmd_request_review(a):
+    r = Run()
+    r.s["design"]["review_requested"] = True
+    r.save()
+    print(next_step(r))
+
+
+def record_design_review(r, verdict):
+    if not r.design_checked():
+        raise Refused("the design is not checked yet; factory-orchestrator runs `design-ok` first")
+    design = r.design_hash()
+    require_current_report(r, "design-review", "Design", design)
+    r.s["design"]["review"] = {"design": design, "verdict": verdict, "at": now()}
+    r.save()
+    r.log("verdict", who="design-review", verdict=verdict, design=design)
+    print(f"design review: {verdict} recorded for design {design}")
+
+
+def approve_design(r):
+    """Called by hooks only, on the user's own answer. Returns what to tell Claude."""
+    if not r.design_checked():
+        return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
+    if r.design_review_due():
+        return "The principal engineer has not reviewed this design yet, so it can't be approved. Run `factory.py next`."
+    r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
+    r.save()
+    r.log("design_approved", design=r.design_hash())
+    return f"The user approved design {r.design_hash()}. It is recorded. Run `factory.py next`."
+
+
 def cmd_plan_ok(a):
     r, errs = Run(), []
+    r.check_builds()
+    r.check_design_approved()
     acs, tasks, evals = criteria(r), r.tasks(), r.evals()
     if not acs:
         errs.append("requirements.md needs acceptance criteria written as `- AC1: ...`")
@@ -541,7 +1103,7 @@ def cmd_plan_ok(a):
     if errs:
         raise Refused("plan rejected:\n  - " + "\n  - ".join(errs))
     if r.s["evals_hash"]:
-        r.check_evals_frozen()
+        r.check_frozen()
         if all(r.status(t["id"]) == "done" for t in tasks):
             raise Refused("this is a repair round: add at least one new task to plan.json for the findings")
     else:
@@ -554,6 +1116,7 @@ def cmd_plan_ok(a):
                           "work was done. Fix them, or for a pure refactor set \"behavior_preserving\": \"why\" in plan.json.")
         r.s["evals_before"] = res["results"]
         r.s["evals_hash"] = r.evals_hash()
+        r.s["requirements_hash"] = digest(r.dir / "requirements.md")
         r.s["eval_ids"] = eids
         print(f"evals frozen. Passing before the work (they guard existing behavior): {', '.join(passing) or 'none'}")
     r.s["plan_ok"], r.s["phase"] = True, "build"
@@ -580,8 +1143,10 @@ def cmd_amend(a):
 
 def cmd_wave(a):
     r = Run()
+    r.check_builds()
     if not r.s["plan_ok"]:
         raise Refused("the plan is not accepted yet")
+    r.check_design_approved()
     if r.in_progress():
         raise Refused("still in progress: " + ", ".join(t["id"] for t in r.in_progress()))
     picked, cap = [], profile().get("max_parallel_workers", 3)
@@ -612,17 +1177,23 @@ def cmd_task_done(a):
     for tid in a.ids:
         r.s["tasks"][tid] = "done"
     if not r.in_progress():
-        allowed = [g for t in r.tasks() for g in t["files"]]
-        stray = [f for f in changed_files() if f not in r.s["dirty_at_start"] and not owns(allowed, f)]
+        stray = r.unowned_changes()
         if stray:
             r.log("stray_files", files=stray)
-            print("Files changed that no task owns (the verifier must look at these): " + ", ".join(stray))
+            print("Files changed that no task owns. The verifier can't pass the run until a repair task owns "
+                  "or restores them: " + ", ".join(stray))
     r.save()
     print(next_step(r))
 
 
 def cmd_record(a):
     r = Run()
+    if a.who == "design-review":
+        record_design_review(r, a.verdict)
+        return
+    if a.who == "logs":
+        record_logs(r, a.verdict)
+        return
     fp, rep = fingerprint(), r.dir / a.who
     if a.who == "memory":
         check_memory(r)
@@ -631,14 +1202,26 @@ def cmd_record(a):
         print("memory recorded")
         return
     r.check_untouched()
-    if not (rep / "report.md").exists():
-        raise Refused(f"write your report to {r.rel}/{a.who}/report.md first")
-    if a.verdict == "PASS":
+    r.check_frozen()
+    require_current_report(r, a.who, "Code", fp)
+    if r.mode == "read-only":
+        if a.who != "verifier" or a.verdict != "PASS":
+            raise Refused("a read-only run ends with `record verifier PASS` once the report answers every criterion, "
+                          "or says why one can't be answered.")
+        r.check_unchanged()
+        r.check_flows()
+    elif a.verdict == "PASS":
+        r.check_design_approved()
         if a.who == "verifier":
+            stray = r.unowned_changes()
+            if stray:
+                raise Refused("PASS refused, no task owns these changed files: " + ", ".join(stray) + ". Record FAIL "
+                              "and name them, so a repair task takes them on or restores them.")
             if not r.s["checks"] or r.s["checks"]["fingerprint"] != fp:
                 raise Refused("run `factory.py checks` on the current code first")
             if broken_checks(r):
                 raise Refused("PASS refused, these checks fail: " + ", ".join(broken_checks(r)))
+            r.check_flows()
         else:
             judge_gate(r, fp)
     text = (rep / "report.md").read_text()
@@ -649,20 +1232,34 @@ def cmd_record(a):
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
 
 
+def require_current_report(r, who, label, expected):
+    """A report counts only for what it names, so one from an earlier state can't be reused."""
+    path = r.dir / who / "report.md"
+    if not path.exists():
+        raise Refused(f"write your report to {r.rel}/{who}/report.md first")
+    if not re.search(rf"^{label}:\s*`?{expected}`?\s*$", path.read_text(encoding="utf-8"), re.M):
+        raise Refused(f"{r.rel}/{who}/report.md is not about the current state. Check it again, then put "
+                      f"`{label}: {expected}` on a line of its own in the report.")
+
+
 def judge_gate(r, fp):
-    r.check_evals_frozen()
+    r.check_frozen()
     v = r.record("verifier")
     if not v or v["verdict"] != "PASS":
         raise Refused("the verifier has not passed the current code")
+    r.check_flows()
+    r.check_logs()
     ev = r.s["evals"]
     if not ev or ev["fingerprint"] != fp:
         raise Refused("run `factory.py run-evals` on the current code first")
     if ev["tree_changed"]:
         raise Refused("PASS refused, an eval changed source files")
     ran = {e["id"]: e["pass"] for e in ev["results"]}
-    g = load(r.dir / "judge" / "grades.json", {}) or {}
-    rub = {x["id"]: x for x in g.get("rubric", [])}
-    req = {x["id"]: x for x in g.get("requirements", [])}
+    grades = r.dir / "judge" / "grades.json"
+    rub = {x.get("id"): x for x in load_records(grades, "rubric")}
+    req = {x.get("id"): x for x in load_records(grades, "requirements")}
+    if (load(grades, {}) or {}).get("code") != fp:
+        raise Refused(f'grades.json is not about the current code. Grade it again and set "code": "{fp}"')
     bad = []
     for e in r.evals():
         if e.get("type", "command") == "command":
@@ -703,7 +1300,10 @@ def check_memory(r):
 
 def cmd_rework(a):
     r = Run()
+    r.check_builds()
     failed = [w for w in ("verifier", "judge") if (r.record(w) or {}).get("verdict") == "FAIL"]
+    if (r.log_record() or {}).get("verdict") == "FAIL":
+        failed.append("log-checker")
     if not failed and not a.reason:
         raise Refused("nothing has failed on the current code; pass --reason if a worker is blocked")
     if r.s["round"] >= r.s["max_rounds"]:
@@ -731,24 +1331,33 @@ def cmd_resume(a):
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
+        write_atomic(r.dir / "session", a.session)
     r.save()
     print(next_step(r))
 
 
-def close(r, phase, headline):
+def report(r, headline):
     files = changed_files()
     ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
     before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
-    g = {x["id"]: x for x in (load(r.dir / "judge" / "grades.json", {}) or {}).get("rubric", [])}
+    g = {x.get("id"): x for x in load_records(r.dir / "judge" / "grades.json", "rubric")}
     mark = lambda ok: "pass" if ok else "FAIL" if ok is False else "not run"
     L = [f"# {r.s['title']}", "", headline, "", f"- Run: `{r.id}`", f"- Repair rounds used: {r.s['round']}",
-         f"- Code fingerprint: `{fingerprint()}`", "- " + (f"Branch: `{r.s['baseline']['branch']}`, nothing committed or pushed"
+         f"- Mode: {r.mode}", f"- Code fingerprint: `{fingerprint()}`",
+         "- " + (f"Started on branch: `{r.s['baseline']['branch']}`" + ("" if r.mode in ("commit", "push") else ", nothing committed or pushed")
                   if has_git() else "This folder has no git. See the change with `python3 .factory/factory.py diff`"), "",
          "## Files changed", ""] + [f"- `{f}`" + (" (already changed before the run)" if f in r.s["dirty_at_start"] else "") for f in files]
+    if r.s["design"]["approved"]:
+        L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you" +
+              (f"; principal engineer review: {r.design_review()['verdict']}" if r.design_review() else "; not reviewed by the principal engineer")
+              + f". Details: {r.rel}/design.json"]
     L += ["", "## Checks", ""] + [f"- {c['name']}: {mark(c['pass'])}" for c in (r.s["checks"] or {}).get("results", [])]
     was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
     if was:
         L += ["", "Already failing before the run: " + ", ".join(was)]
+    L += flow_report(r)
+    if r.mode == "read-only":
+        return L + ["", "## Findings", "", f"In {r.rel}/verifier/report.md"]
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
     for e in r.evals():
         if e.get("type", "command") == "command":
@@ -760,20 +1369,99 @@ def close(r, phase, headline):
     old = split_rules((r.dir / "CLAUDE.md.before").read_text())
     cur = split_rules(CLAUDE_MD.read_text()) if CLAUDE_MD.exists() else None
     new = [x for x in (cur[1] if cur else "").splitlines() if x.startswith("- ") and x not in (old[1] if old else "")]
-    L += ["", "## Rules added to CLAUDE.md", ""] + (new or ["None"])
-    (r.dir / "report.md").write_text("\n".join(L) + "\n")
+    return L + ["", "## Rules added to CLAUDE.md", ""] + (new or ["None"])
+
+
+def close(r, phase, lines):
+    write_atomic(r.dir / "report.md", "\n".join(lines) + "\n")
     r.s["phase"], r.s["finished"], r.s["final_fingerprint"] = phase, now(), fingerprint()
     r.save()
     r.log(phase)
-    ACTIVE.write_text("")
-    print("\n".join(L))
+    write_atomic(ACTIVE, "")
+    print("\n".join(lines))
     print(f"\nFull report: {r.rel}/report.md")
+
+
+def git_write(*args):
+    """Git with the user's own hooks and signing, and no way to wait for input that never comes."""
+    try:
+        done = subprocess.run(["git", "--literal-pathspecs", *args], cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors="replace", timeout=480, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git {args[0]} took longer than 8 minutes")
+    if done.returncode:
+        raise Refused(f"git {args[0]}: {(done.stderr or done.stdout).strip()[-1500:]}")
+
+
+def new_branch_name(title):
+    base = "factory/" + (re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].strip("-") or "change")
+    taken = set(git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").decode().split())
+    names = [base] + [f"{base}-{number}" for number in range(2, 100)]
+    return next(name for name in names if not any(ref.endswith("/" + name) for ref in taken))
+
+
+def commit_to_branch(r, files, branch):
+    """Commit exactly `files` to a new branch, or leave everything as it was and say why not."""
+    base = r.s["baseline"]
+    git_write("switch", "-q", "-c", branch)
+    try:
+        git_write("add", "-A", "--", *files)
+        git_write("commit", "-q", "-m", f"{r.s['title']}\n\nBuilt and verified by software factory run {r.id}.", "--only", "--", *files)
+    except Refused:
+        git_write("reset", "-q", "--", *files)
+        git_write("switch", "-q", *(["--detach", base["head"]] if base["branch"] == "HEAD" else [base["branch"]]))
+        git_write("branch", "-q", "-D", branch)
+        raise
+
+
+def ship(r, files):
+    """Commit, and in push mode push, what was just verified. Returns lines for the report.
+
+    A failure here doesn't undo the verdict: the work is good and still in the working tree or on the branch.
+    """
+    if not files:
+        return ["The code did not change, so there is nothing to commit."]
+    verified, branch = {f: file_state(f) for f in files}, new_branch_name(r.s["title"])
+    r.s["shipping"] = branch
+    r.save()
+    try:
+        commit_to_branch(r, files, branch)
+    except Refused as e:
+        return ["**Not committed.** The verified changes are still in the working tree.", "", "```", str(e), "```"]
+    finally:
+        r.s["shipping"] = None
+    lines = [f"Committed to `{branch}`, which is checked out now."]
+    committed = set(git("diff", "--name-only", "-z", "--no-renames", "HEAD~1", "HEAD").decode().strip("\0").split("\0"))
+    altered = sorted(set(files) ^ committed | {f for f in files if file_state(f) != verified[f]} | set(changed_files()) & set(files))
+    if altered:
+        return lines + ["", "**Not pushed.** A commit hook changed the code after it was verified: " + ", ".join(altered) +
+                        ". Review that before you push."]
+    if git("status", "--porcelain", "--", "CLAUDE.md"):
+        lines += ["`CLAUDE.md` has uncommitted changes, such as learned rules. They are left for you."]
+    if r.mode == "commit":
+        return lines + [f"Not pushed. To push: `git push -u <remote> {branch}`"]
+    remote = r.s["remote"]
+    try:
+        git_write("push", "-q", "-u", remote, f"refs/heads/{branch}:refs/heads/{branch}")
+    except Refused as e:
+        return lines + ["", f"**Not pushed.** To try again: `git push -u {remote} {branch}`", "", "```", str(e), "```"]
+    base = r.s["baseline"]["branch"]
+    return lines + [f"Pushed to `{remote}`. To open a pull request on GitHub: `gh pr create --head {branch}"
+                    + ("" if base == "HEAD" else f" --base {base}") + "`"]
 
 
 def cmd_finish(a):
     r = Run()
     r.check_untouched()
-    r.check_evals_frozen()
+    r.check_frozen()
+    if r.mode == "read-only":
+        r.check_unchanged()
+        if not r.record("verifier"):
+            raise Refused("factory-verifier has not recorded its report yet")
+        r.check_logs()
+        close(r, "done", report(r, "**Read-only run finished. Nothing in the repo changed.**"))
+        return
+    r.check_design_approved()
     left = [t["id"] for t in r.tasks() if r.status(t["id"]) != "done"]
     if left or not r.s["plan_ok"]:
         raise Refused("tasks not finished: " + ", ".join(left))
@@ -786,12 +1474,50 @@ def cmd_finish(a):
     if (r.s["records"].get("memory") or {}).get("round") != r.s["round"]:
         raise Refused("factory-memory has not run for this round")
     check_memory(r)
-    close(r, "done", "**Verified and judged. Ready for your review.**")
+    lines = report(r, "**Verified and judged. Ready for your review.**")
+    if r.mode in ("commit", "push"):
+        lines += ["", "## Commit and push", ""] + ship(r, changed_files())
+    close(r, "done", lines)
 
 
 def cmd_abort(a):
-    r = Run()
-    close(r, "stopped", f"**Stopped, not finished:** {a.reason}")
+    if a.force:
+        run_id = active_id()
+        if not run_id:
+            raise Refused("no active factory run")
+        write_atomic(ACTIVE, "")
+        print(f"run {run_id} closed without a report: {a.reason}. The code and .factory/runs/{run_id}/ are untouched.")
+        return
+    try:
+        r = Run()
+        close(r, "stopped", report(r, f"**Stopped, not finished:** {a.reason}"))
+    except Refused as e:
+        raise Refused(f"{e}\nIf the run's own files are damaged, close it with `abort --force --reason ...`.")
+
+
+def log_step(r):
+    if r.logs_due() == "check":
+        return "launch factory-log-checker, because the user asked for the logs"
+    return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then ask with AskUserQuestion, using "
+            f"exactly the question \"{logs_question(r)}\" and the options `Go on without logs`, `Try again` and `Stop`")
+
+
+def design_step(r):
+    """What is still needed before the user has approved the design, or None."""
+    state, folder = r.s["design"], r.rel
+    if r.design_approved():
+        return None
+    if not r.design_checked():
+        what = "revise" if (r.dir / "design.json").exists() else "write"
+        return f"launch factory-orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`"
+    if r.design_review_due():
+        return "launch factory-principal-engineer to review the design"
+    review = r.design_review()
+    if review and review["verdict"] == "FAIL" and not state["sent_back"]:
+        return (f"launch factory-orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
+    return ("run `python3 .factory/factory.py design`, show the user that page, then ask with AskUserQuestion, using exactly "
+            f"the question \"{approval_question(r)}\" and the options `Approve`, `Change it`, `Principal engineer review` "
+            "and `Stop`")
 
 
 def next_step(r):
@@ -804,21 +1530,37 @@ def next_step(r):
         return head + f"collect the requirements and write {d}/requirements.md with criteria as `- AC1: ...`"
     if not s["baseline_checks"]:
         return head + "run `python3 .factory/factory.py checks --baseline`"
+    flows_due = f"; it also runs the personalised tests the user asked for: {', '.join(s['flows']['names'])}" if s["flows"]["names"] else ""
+    if r.mode == "read-only":
+        if not r.record("verifier"):
+            return head + "launch factory-verifier for a read-only run" + flows_due
+        if r.logs_due():
+            return head + log_step(r)
+        return head + "run `python3 .factory/factory.py finish` and give the user the findings"
+    if design_step(r):
+        return head + design_step(r)
     if not s["plan_ok"]:
         if s["round"]:
             return head + (f"launch factory-orchestrator to add repair tasks to {d}/plan.json. Reason: "
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
-        return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json from {d}/requirements.md"
+        return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
     if r.in_progress():
         return head + ("workers own " + ", ".join(t["id"] for t in r.in_progress()) +
                        ". When a worker reports it finished, run `task-done <id>`; if it is blocked, `rework --reason ...`")
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
         return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
-    for who in ("verifier", "judge"):
-        rec = r.record(who)
+    for who in ("verifier", "logs", "judge"):
+        if who == "logs":
+            if r.logs_due():
+                return head + log_step(r)
+            rec = r.log_record()
+            if not rec:
+                continue
+        else:
+            rec = r.record(who)
         if not rec:
-            return head + f"launch factory-{who}"
+            return head + f"launch factory-{who}" + (flows_due if who == "verifier" else "")
         if rec["verdict"] == "FAIL":
             if not spent:
                 return head + "run `python3 .factory/factory.py rework`"
@@ -864,9 +1606,10 @@ SHIP = re.compile(
 GIT = re.compile(r"(?:^|[\s;&|()`\"'/{])git((?:\s+(?:-[Cc]\s+(?:\"[^\"]*\"|'[^']*'|\S+)|--?[\w-]+(?:=\S+)?))*)\s+([\w-]+)([^;&|\n)]*)")
 READ_VERBS = {"get", "list", "search", "fetch", "lookup", "read", "query", "find", "describe", "view", "resolve"}
 VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", "linear", "notion", "atlassian", "sentry"}
-STAGES = {"plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator", "record verifier": "factory-verifier",
-          "record judge": "factory-judge", "record memory": "factory-memory"}
-CONDUCTOR = {"start", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
+STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
+          "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
+          "run-flows": "factory-verifier", "record logs": "factory-log-checker", "record judge": "factory-judge", "record memory": "factory-memory"}
+CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
 
 
 def mcp_reads(tool):
@@ -908,6 +1651,20 @@ def in_temp(p):
     return any(q.startswith(t + "/") for t in temps)
 
 
+# Credentials the database client reads by itself. No agent needs to see them.
+CREDENTIAL_FILES = re.compile(r"\.pgpass\b|\bPGPASS(?:FILE|WORD)\b|\.pg_service\.conf\b|\.my\.cnf\b")
+# A client run directly on this machine; one inside a container (`docker exec db psql`) is the repo's own test database.
+DATABASE_CLIENT = re.compile(r"(?:^|[;&|({`\n]\s*|\b(?:sudo|env|time|xargs)\s+|-c\s+[\"'])(?:\w+=\S*\s+)*(?:\S*/)?"
+                             r"(?:psql|pg_dump|pg_restore|pg_dumpall|createdb|dropdb|mysql|mysqldump|mongosh|sqlcmd)\b(?!\.|/)")
+SQL_WRITE = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|merge\s+into|truncate\s+\w|"
+                       r"(?:drop|alter|create)\s+(?:table|schema|database|index|view|role|user|function)|grant\s+\w+\s+on)\b", re.I)
+
+
+def writes_sql(inputs):
+    """Whether a connector call carries SQL that changes data, whatever the tool is called."""
+    return any(isinstance(value, str) and SQL_WRITE.search(value) for value in inputs.values())
+
+
 def judge_call(data, r):
     """Reason to deny this tool call, or None."""
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
@@ -919,16 +1676,23 @@ def judge_call(data, r):
         if not mcp_reads(tool):
             return (f"{tool} may change something outside this repo. During a factory run connectors are read-only. "
                     "Put what you wanted to do in the final summary for the user.")
+        if writes_sql(inp):
+            return "this query changes data. During a factory run connectors are read-only."
         return None
 
     if tool in ("Bash", "PowerShell"):
         cmd = inp.get("command", "")
         g = git_problem(cmd)
         if g:
-            return (f"`{g}` is off during a factory run: the user reviews, commits and pushes themselves. "
-                    "Leave the changes in the working tree. Read-only git (status, diff, log, show) works.")
+            return (f"`{g}` is off during a factory run. Leave the changes in the working tree: the user takes it from "
+                    "there, or `finish` commits them if the user chose that. Read-only git (status, diff, log, show) works.")
         if SHIP.search(cmd):
             return "publishing, releasing and deploying are off during a factory run; the user does those."
+        if CREDENTIAL_FILES.search(cmd):
+            return "stored database credentials are off limits. `run-flows` uses them without showing them."
+        if DATABASE_CLIENT.search(cmd):
+            return ("agents don't connect to databases directly during a factory run. Use the repo's own tests, or "
+                    "`run-flows` if the user asked for personalised tests.")
         for m in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", cmd):
             key = m.group(1) if m.group(1) != "record" else f"record {m.group(2)}"
             if key in STAGES and who != STAGES[key]:
@@ -939,17 +1703,22 @@ def judge_call(data, r):
                 return "workers don't see or run the evals; work from the task and the acceptance criteria."
         if who == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", cmd):
             return "workers don't see the evals; work from the task and the acceptance criteria."
-        if (re.search(r"\.factory/(?:factory\.py|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
+        if (re.search(r"\.factory/(?:factory\.py|flows|local\.json|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
                 and re.search(r"(?:^|[^<>=0-9-])>{1,2}\s*\S*(?:\.factory|\.claude|state\.json)|\btee\b|\bsed\s+-i|\b(?:rm|mv|cp|truncate|chmod)\s", cmd)):
             return "the factory's own files can't be changed during a run."
         return None
+
+    if tool == "AskUserQuestion":
+        return "only the user answers questions; leave `answers` out." if inp.get("answers") else None
 
     path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
     rel = rel_to_root(path, cwd) if path else ""
 
     if tool in ("Read", "Grep", "Glob"):
+        if CREDENTIAL_FILES.search(str(path)):
+            return "stored database credentials are off limits."
         if who == "factory-worker" and rel is not None and (rel + "/").startswith(".factory/"):
-            if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|plan\.json|verifier/report[^/]*\.md))", rel)):
+            if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|design\.json|plan\.json|verifier/report[^/]*\.md))", rel)):
                 return "workers don't see the evals; read requirements.md, plan.json or the verifier report."
         return None
 
@@ -970,7 +1739,14 @@ def judge_call(data, r):
         if who == "factory-memory":
             ok = rel == "CLAUDE.md" or (sub or "").startswith("memory/")
         elif who == "factory-orchestrator":
-            ok = sub in ("plan.json", "evals.json") or (sub or "").startswith("evals/")
+            ok = sub in ("design.json", "plan.json", "evals.json") or (sub or "").startswith("evals/")
+            if ok and sub != "design.json" and not r.design_approved():
+                return ("the user approves the design before the plan and evals are written. Finish design.json, "
+                        "run `design-ok` and report back.")
+        elif who == "factory-log-checker":
+            ok = (sub or "").startswith("log-check/")
+        elif who == "factory-principal-engineer":
+            ok = (sub or "").startswith("design-review/")
         elif who in ("factory-verifier", "factory-judge"):
             ok = (sub or "").startswith(who.split("-")[1] + "/")
         elif who is None:
@@ -982,10 +1758,85 @@ def judge_call(data, r):
     return None
 
 
+def hook_on_damaged_run(a, data, problem):
+    """Unreadable run state fails closed for the factory's own calls and leaves every other session alone."""
+    session_file = RUNS / active_id() / "session"
+    session = session_file.read_text().strip() if session_file.exists() else ""
+    ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
+    if a.event != "pre" or not (ours or (session and session == data.get("session_id"))):
+        return
+    command = (data.get("tool_input") or {}).get("command", "")
+    if re.fullmatch(r"python3 \.factory/factory\.py abort --force --reason (?:\"[^\"`$]*\"|'[^']*'|[\w-]+)", command.strip()):
+        return
+    raise Refused(f"{problem}\nTell the user. To close the run: `python3 .factory/factory.py abort --force --reason \"...\"`")
+
+
+def hook_user_answer(data, r):
+    """Record what the user picked, when the question is exactly one the engine asked for."""
+    response = data.get("tool_response")
+    answers = response.get("answers") if isinstance(response, dict) else None
+    if isinstance(answers, dict) and answers.get(approval_question(r)) == "Approve":
+        return approve_design(r)
+    if isinstance(answers, dict) and answers.get(logs_question(r)) == "Go on without logs":
+        return skip_logs(r)
+    return None
+
+
+def hook_user_command(data, r):
+    """Act on what the user typed after /factory. Claude Code sends this only for commands a person enters."""
+    text = (data.get("command_args") or "").strip()
+    if text == "approve":
+        return approve_design(r) if r else "There is no active factory run to approve."
+    if text == "skip-logs":
+        return skip_logs(r) if r else "There is no active factory run."
+    if not text or text.split()[0] in COMMANDS:
+        return None
+    request = parse_request(text)
+    save(request_file(data.get("session_id")), {**request, "at": now()})
+    note = f"The user chose mode `{request['mode']}`: {MODE_MEANS[request['mode']]}. `start` applies it."
+    if request["flows"]:
+        note += f" Personalised tests asked for: {', '.join(request['flows'])}."
+    if request["logs"]:
+        note += " A log check was asked for."
+    if request["ignored"]:
+        note += (f" {', '.join(request['ignored'])} appears inside the request, so it was read as part of the work. "
+                 "If the user may have meant it as an option, tell them options go before the request.")
+    return note
+
+
+def forges_user_choice(data):
+    """Whether a tool call would write what only a hook may record: the user's mode and approval."""
+    tool_input = data.get("tool_input") or {}
+    target = tool_input.get("command", "") if data.get("tool_name") in ("Bash", "PowerShell") else (
+        tool_input.get("file_path", "") if data.get("tool_name") in ("Edit", "Write", "NotebookEdit") else "")
+    return bool(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/requests\b", target))
+
+
+def deny(reason):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": "[factory] " + reason}}))
+
+
 def cmd_hook(a):
     data = json.load(sys.stdin)
-    r = Run() if active_id() else None
+    if a.event == "pre" and forges_user_choice(data):
+        deny("hooks are called by Claude Code only; they carry the user's own choices.")
+        return
+    try:
+        r = Run() if active_id() else None
+    except Refused as e:
+        hook_on_damaged_run(a, data, e)
+        return
     ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
+    if a.event == "command":
+        try:
+            note = hook_user_command(data, r)
+        except Refused as e:
+            print(json.dumps({"decision": "block", "reason": f"[factory] {e}"}))
+            return
+        if note:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptExpansion", "additionalContext": "[factory] " + note}}))
+        return
     # Another session in the same repo is left alone.
     mine = bool(r) and (not r.s["session"] or r.s["session"] == data.get("session_id"))
     if not (ours or mine):
@@ -993,8 +1844,11 @@ def cmd_hook(a):
     if a.event == "pre":
         why = judge_call(data, r)
         if why:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                     "permissionDecisionReason": "[factory] " + why}}))
+            deny(why)
+    elif a.event == "post" and mine and not ours:
+        note = hook_user_answer(data, r)
+        if note:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "[factory] " + note}}))
     elif a.event == "stop" and mine:
         busy = any(t.get("status") in ("running", "pending", "in_progress") for t in data.get("background_tasks") or [])
         if not r.s["waiting"] and not busy:
@@ -1002,7 +1856,9 @@ def cmd_hook(a):
                               "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input \"question\"` and ask."}))
     elif a.event == "subagent-stop" and r and not data.get("stop_hook_active"):
         who = data.get("agent_type", "")
-        need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok"),
+        need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
+                "factory-principal-engineer": (bool(r.design_review()), "record design-review PASS|FAIL"),
+                "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
                 "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
                 "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
                 "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory")}
@@ -1026,31 +1882,43 @@ def main():
     reason = (["--reason"], {"required": True})
     add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
-        (["--allow-dirty"], {"action": "store_true"}))
+        (["--allow-dirty"], {"action": "store_true"}),
+        (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
+        (["--flows"], {"default": "", "help": "personalised tests the user asked for: names with commas, or all"}),
+        (["--logs"], {"action": "store_true", "help": "the user asked to check the logs of those tests"}))
     add("next", cmd_next, "print the next step")
     add("status", cmd_status, "show the run and its tasks")
     add("checks", cmd_checks, "run the repo's own checks", (["--baseline"], {"action": "store_true"}),
         (["--accept-failing"], {"action": "store_true"}))
     add("diff", cmd_diff, "show every change against the baseline", (["--names"], {"action": "store_true"}))
+    add("design-ok", cmd_design_ok, "validate the design before review and approval")
+    add("design", cmd_design, "print the design for the user to approve")
+    add("request-review", cmd_request_review, "have the principal engineer review the design")
     add("plan-ok", cmd_plan_ok, "validate the plan and freeze the evals")
     add("amend-evals", cmd_amend, "correct a wrong eval, on the record", reason)
     add("wave", cmd_wave, "claim the next tasks that can run in parallel")
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
-    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["verifier", "judge", "memory"]}),
-        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL"]}))
+    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
+    add("flow", cmd_flow, "personalised tests, outside a run", (["action"], {"choices": ["list", "sync", "databases", "run"]}),
+        (["names"], {"nargs": "*"}))
+    add("run-flows", cmd_run_flows, "run the personalised tests the user asked for in this run")
     add("finish", cmd_finish, "final gate and report")
-    add("abort", cmd_abort, "stop the run, leave the code", reason)
-    add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "stop", "subagent-stop"]}))
+    add("abort", cmd_abort, "stop the run, leave the code", reason,
+        (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
+    add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "post", "command", "stop", "subagent-stop"]}))
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:
-        p.error("record verifier|judge needs PASS or FAIL")
+        p.error(f"record {a.who} needs PASS or FAIL")
+    if a.cmd == "record" and a.verdict == "UNAVAILABLE" and a.who != "logs":
+        p.error("only logs can be UNAVAILABLE")
     try:
         a.fn(a)
-    except Refused as e:
+    except (Refused, FlowProblem) as e:
         # In the pre hook, exit 2 blocks the call, so a broken run fails closed.
         print(f"factory: {e}", file=sys.stderr)
         sys.exit(1 if a.cmd != "hook" else 2 if a.event == "pre" else 0)
