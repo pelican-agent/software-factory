@@ -1,0 +1,66 @@
+# Software factory for Claude Code
+
+Give it a request or a Jira ticket. It asks its questions once, then plans, codes, verifies and grades on its own, and leaves the result **uncommitted** in your working tree for you to review.
+
+Attach it to any project with one command. Python standard library only.
+
+> Early software. The engine and hooks are tested; the agent prompts have had little real-world use. Expect to tune them, and read the diff before you commit.
+
+## Quick start
+
+You need [Claude Code](https://code.claude.com/docs) (desktop or terminal), Python 3.9+ and git, on macOS or Linux.
+
+```bash
+git clone https://github.com/rrvrs/software-factory.git
+software-factory/.factory/attach.sh "/path/to/your/repo"
+```
+
+Open that repo in Claude Code:
+
+```
+/factory setup                       once per repo: fit the checks and notes to it
+/factory add a --json flag to export
+/factory PROJ-123                    needs the Atlassian connector
+/factory status | resume | abort
+```
+
+## How it works
+
+| Stage | Who | What |
+|---|---|---|
+| Requirements | your session | Reads the request, asks once, writes acceptance criteria |
+| Plan and evals | orchestrator | Splits the work and writes the evals before any code exists |
+| Code | up to 3 workers in parallel | Each edits only its own task's files and can't see the evals |
+| Verify | verifier | Runs your checks, drives the program end to end, never edits code |
+| Grade | judge | Every eval and every criterion, against your original words |
+| Learn | memory | Turns mistakes into rules in `CLAUDE.md` |
+
+A failed verdict opens a repair round, three at most. Then it stops and tells you what still fails.
+
+## What is enforced by code
+
+A small engine (`.factory/factory.py`) and Claude Code hooks hold the line, so these don't depend on an agent's word:
+
+- No commits, pushes, publishing, deploys or connector writes during a run.
+- Workers can't edit files their task doesn't own.
+- Evals are frozen before coding, and must fail first.
+- A PASS is refused while a check or eval fails, and counts only for the exact code it was given on.
+- Checks that already fail stop the run until you decide.
+
+**This is a guardrail, not a sandbox.** Shell commands are matched by pattern, so an unusual one can get through. Don't run it where the shell can reach production credentials.
+
+Each run starts at least five agents, mostly on Opus by default, so it uses far more than a normal session. Change the `model` lines in `.claude/agents/factory-*.md` to spend less.
+
+## What it adds to your repo
+
+`.factory/`, `.claude/agents/factory-*.md`, `.claude/skills/factory/`, three hooks and a few allow rules in `.claude/settings.json`, and a section in `CLAUDE.md`. Existing settings and text are kept. [.factory/README.md](.factory/README.md) covers tuning, updating and removing it.
+
+It detects JavaScript/TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else, `/factory setup` helps you list the checks.
+
+## Contributing
+
+Run `tests/engine.sh` and `tests/no_git.sh`; no dependencies or API key needed. A new guard needs a test for what it blocks and one for what it must still allow. If you change a prompt, say in the pull request what run made you change it.
+
+## License
+
+[Apache 2.0](LICENSE). An independent project, not affiliated with or endorsed by Anthropic.

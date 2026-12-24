@@ -1,0 +1,1065 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rahul Veer Singh
+"""Software factory engine: run state, quality gates and Claude Code hooks.
+
+The agents do the thinking. This file does the parts that must not depend on an
+agent's word: who may write where, whether checks and evals really passed, and
+whether the code still matches what was verified. Standard library only,
+Python 3.9+. Run `python3 .factory/factory.py --help` for the commands.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FDIR = ROOT / ".factory"
+RUNS = FDIR / "runs"
+ACTIVE = RUNS / "ACTIVE"
+PROFILE = FDIR / "profile.json"
+CLAUDE_MD = ROOT / "CLAUDE.md"
+RULES_START = "<!-- factory:rules:start -->"
+RULES_END = "<!-- factory:rules:end -->"
+CATEGORIES = ("correctness", "edge_case", "end_to_end")
+# Factory bookkeeping, never part of the code being verified.
+EXCLUDE = (".factory", ".claude", "CLAUDE.md")
+SNAPSHOT = FDIR / "snapshot.git"
+# Used only when the folder has no git; its own .gitignore files count too.
+SNAPSHOT_IGNORE = [".DS_Store", ".env", ".env.*", "!.env.example", "*.pem", "*.key", "*.log", "*.rdb", "*.sqlite",
+                   "*.pyc", "__pycache__/", ".venv/", "venv/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/",
+                   "node_modules/", "dist/", "build/", "target/", "out/", ".gradle/", ".next/", "coverage/",
+                   "vendor/", "Pods/", ".idea/", ".vscode/"]
+
+
+class Refused(Exception):
+    """A gate said no. The message tells the agent what to do about it."""
+
+
+# ---------------------------------------------------------------- basics
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def load(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except json.JSONDecodeError as e:
+        raise Refused(f"{path} is not valid JSON: {e}")
+
+
+def save(path, data):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def has_git():
+    return (ROOT / ".git").exists()
+
+
+def git(*args, ok=(0,)):
+    """Git on the user's repo, or on the private snapshot when the folder isn't a repo."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    base = ["git"] if has_git() else ["git", f"--git-dir={SNAPSHOT}", f"--work-tree={ROOT}"]
+    p = subprocess.run([*base, *args], cwd=ROOT, capture_output=True, env=env)
+    if p.returncode not in ok:
+        raise Refused(f"git {' '.join(args)}: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout
+
+
+def take_snapshot():
+    """Baseline for a folder without git. Lives in .factory, never touches the user's files."""
+    if not SNAPSHOT.exists():
+        subprocess.run(["git", "init", "-q", "--bare", str(SNAPSHOT)], check=True, capture_output=True)
+    (SNAPSHOT / "info").mkdir(exist_ok=True)
+    (SNAPSHOT / "info" / "exclude").write_text("\n".join(["/" + e for e in EXCLUDE] + SNAPSHOT_IGNORE) + "\n")
+    git("add", "-A", ".")
+    git("-c", "user.name=factory", "-c", "user.email=factory@localhost", "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "baseline")
+
+
+def excluded(rel):
+    return any(rel == e or rel.startswith(e + "/") for e in EXCLUDE)
+
+
+def refs_state():
+    """HEAD, current branch and every branch and tag, to notice a commit from any route."""
+    try:
+        head = git("rev-parse", "HEAD").decode().strip()
+    except Refused:
+        raise Refused("this repo has no commits yet; make a first commit yourself, then start")
+    return {
+        "head": head,
+        "branch": git("rev-parse", "--abbrev-ref", "HEAD").decode().strip(),
+        "refs": hashlib.sha256(git("for-each-ref", "refs/heads", "refs/tags")).hexdigest(),
+    }
+
+
+def changed_files():
+    out = set(git("diff", "HEAD", "--name-only", "-z", "--no-renames").decode().split("\0"))
+    out |= set(git("ls-files", "-o", "--exclude-standard", "-z").decode().split("\0"))
+    skip = (load(PROFILE) or {}).get("ignore", [])
+    return sorted(f for f in out if f and not excluded(f) and not owns(skip, f))
+
+
+def fingerprint():
+    """Hash of every change against HEAD. Any later edit changes it."""
+    h = hashlib.sha256(git("rev-parse", "HEAD"))
+    for rel in changed_files():
+        p = ROOT / rel
+        h.update(rel.encode() + b"\0")
+        if p.is_symlink():
+            h.update(b"L" + os.readlink(p).encode())
+        elif p.is_file():
+            h.update(b"X" if os.access(p, os.X_OK) else b"F")
+            h.update(hashlib.sha256(p.read_bytes()).digest())
+        else:
+            h.update(b"D")
+    return h.hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- run state
+
+def active_id():
+    try:
+        return ACTIVE.read_text(encoding="utf-8").strip() or None
+    except FileNotFoundError:
+        return None
+
+
+class Run:
+    def __init__(self, rid=None):
+        rid = rid or active_id()
+        if not rid:
+            raise Refused("no active factory run")
+        self.id, self.dir = rid, RUNS / rid
+        self.rel = f".factory/runs/{rid}"
+        self.s = load(self.dir / "state.json")
+        if self.s is None:
+            raise Refused(f"run {rid} has no state.json")
+
+    def save(self):
+        save(self.dir / "state.json", self.s)
+
+    def log(self, event, **kw):
+        with open(self.dir / "events.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": now(), "event": event, **kw}) + "\n")
+
+    def plan(self):
+        return load(self.dir / "plan.json", {}) or {}
+
+    def evals(self):
+        return (load(self.dir / "evals.json", {}) or {}).get("evals", [])
+
+    def tasks(self):
+        return self.plan().get("tasks", [])
+
+    def status(self, tid):
+        return self.s["tasks"].get(tid, "todo")
+
+    def in_progress(self):
+        return [t for t in self.tasks() if self.status(t["id"]) == "in_progress"]
+
+    def record(self, who):
+        """The verdict, only if it was given on the code as it is right now."""
+        r = self.s["records"].get(who)
+        return r if r and r["fingerprint"] == fingerprint() else None
+
+    def evals_hash(self):
+        h = hashlib.sha256()
+        files = [self.dir / "evals.json"]
+        if (self.dir / "evals").is_dir():
+            files += sorted(p for p in (self.dir / "evals").rglob("*")
+                            if p.is_file() and "__pycache__" not in p.parts)
+        for p in files:
+            if p.exists():
+                h.update(str(p.relative_to(self.dir)).encode() + b"\0" + p.read_bytes())
+        return h.hexdigest()
+
+    def check_untouched(self):
+        cur = refs_state()
+        if cur != self.s["baseline"]:
+            raise Refused("git HEAD, branch, or refs moved since the run started. The factory never "
+                          "commits. Tell the user; do not try to undo it.")
+
+    def check_evals_frozen(self):
+        if self.s.get("evals_hash") and self.evals_hash() != self.s["evals_hash"]:
+            raise Refused("the evals changed after they were frozen. If an eval is wrong, "
+                          "factory-orchestrator must run `amend-evals --reason ...`.")
+
+
+def profile():
+    p = load(PROFILE)
+    if not p or not p.get("checks"):
+        raise Refused(".factory/profile.json has no checks. Run `factory.py init`, then fill in the "
+                      "commands that build, lint and test this repo.")
+    return p
+
+
+def run_cmd(cmd, timeout, log):
+    log.parent.mkdir(parents=True, exist_ok=True)
+    start = dt.datetime.now()
+    with open(log, "wb") as f:
+        p = subprocess.Popen(cmd, shell=True, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            code = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            code = "timeout"
+    return code, round((dt.datetime.now() - start).total_seconds(), 1)
+
+
+def tail(path, n=25):
+    return "\n".join(Path(path).read_text(errors="replace").splitlines()[-n:])
+
+
+# ---------------------------------------------------------------- globs
+
+def glob_re(g):
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif g.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif g[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif g[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(g[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def owns(globs, rel):
+    return any(glob_re(g).match(rel) for g in globs)
+
+
+def overlap(a, b):
+    wild = re.compile(r"[*?]")
+    for x in a:
+        for y in b:
+            if not wild.search(y) and glob_re(x).match(y):
+                return True
+            if not wild.search(x) and glob_re(y).match(x):
+                return True
+            if wild.search(x) and wild.search(y):
+                px, py = wild.split(x)[0], wild.split(y)[0]
+                if px.startswith(py) or py.startswith(px):
+                    return True
+    return False
+
+
+# ---------------------------------------------------------------- commands
+
+MANIFESTS = ("package.json", "pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "Cargo.toml", "pyproject.toml",
+             "setup.py", "requirements.txt", "Gemfile", "composer.json", "mix.exs", "pubspec.yaml", "Package.swift",
+             "*.sln", "*.csproj")
+SKIP_DIRS = {"node_modules", "vendor", "target", "build", "dist", "venv", "Pods", "out"}
+
+
+def is_project(d):
+    return any(next(d.glob(m), None) for m in MANIFESTS)
+
+
+def children(d):
+    return sorted(x for x in d.iterdir() if x.is_dir() and not x.name.startswith(".") and x.name not in SKIP_DIRS)
+
+
+def cmd_init(a):
+    if PROFILE.exists() and not a.force:
+        print(".factory/profile.json exists; use --force to detect again")
+        return
+    langs, checks, seen = [], [], set()
+    # The root project; without one, a monorepo's projects up to two folders down.
+    dirs = [ROOT] if is_project(ROOT) else [
+        d for c in children(ROOT) for d in ([c] if is_project(c) else [g for g in children(c) if is_project(g)])]
+    for d in dirs:
+        detect(d, langs, checks, seen)
+    if not checks and (ROOT / "Makefile").exists():
+        targets = re.findall(r"^(lint|check|test|build)\s*:", (ROOT / "Makefile").read_text(errors="replace"), re.M)
+        checks += [{"name": t, "run": f"make {t}", "timeout": 1200} for t in dict.fromkeys(targets)]
+    docs = [d for d in ("CONTRIBUTING.md", "ARCHITECTURE.md", "AGENTS.md", "README.md", "docs") if (ROOT / d).exists()]
+    save(PROFILE, {"languages": sorted(set(langs)), "checks": checks, "conventions": docs, "ignore": [],
+                   "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": []})
+    print(f"detected {', '.join(sorted(set(langs))) or 'no language'}; "
+          f"checks: {', '.join(c['run'] for c in checks) or 'NONE, `/factory setup` will help you add them'}")
+
+
+def detect(base, langs, checks, seen):
+    where = base.relative_to(ROOT).as_posix()
+
+    def add(name, run, timeout=600):
+        if where != ".":
+            name, run = f"{where}: {name}", f"cd {shlex.quote(where)} && {run}"
+        if run not in seen:
+            seen.add(run)
+            checks.append({"name": name, "run": run, "timeout": timeout})
+
+    has = lambda *n: any((base / x).exists() for x in n)
+    if has("package.json"):
+        pkg = load(base / "package.json", {})
+        deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        langs.append("TypeScript" if has("tsconfig.json") or "typescript" in deps else "JavaScript")
+        pm = ("pnpm" if has("pnpm-lock.yaml") else "yarn" if has("yarn.lock")
+              else "bun" if has("bun.lock", "bun.lockb") else "npm")
+        scripts = pkg.get("scripts", {})
+        for s in ("lint", "typecheck", "type-check", "test", "build", "test:e2e", "e2e"):
+            if s in scripts and "no test specified" not in scripts[s]:
+                add(s, f"{pm} run {s}", 1200 if "e2e" in s else 600)
+    if has("pom.xml"):
+        langs.append("Kotlin" if has("src/main/kotlin") else "Java")
+        add("verify", ("./mvnw" if has("mvnw") else "mvn") + " -B -q verify", 1800)
+    if has("build.gradle", "build.gradle.kts"):
+        langs.append("Kotlin" if has("src/main/kotlin") else "Java")
+        add("build", ("./gradlew" if has("gradlew") else "gradle") + " build", 1800)
+    if has("go.mod"):
+        langs.append("Go")
+        add("vet", "go vet ./...")
+        add("test", "go test ./...", 1200)
+        add("build", "go build ./...")
+    if has("Cargo.toml"):
+        langs.append("Rust")
+        add("clippy", "cargo clippy --all-targets -- -D warnings", 1200)
+        add("test", "cargo test", 1200)
+    if has("pyproject.toml", "setup.py", "requirements.txt"):
+        langs.append("Python")
+        cfg = "".join((base / f).read_text(errors="replace") for f in
+                      ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "setup.cfg") if has(f))
+        tests = [p for t in ("tests", "test") if has(t) for p in (base / t).rglob("*.py")]
+        pre = "uv run " if has("uv.lock") else "poetry run " if has("poetry.lock") else ""
+        if "ruff" in cfg or has("ruff.toml"):
+            add("lint", pre + "ruff check .")
+        if "mypy" in cfg or has("mypy.ini"):
+            add("types", pre + "mypy .")
+        uses = "pytest" in cfg or has("pytest.ini", "conftest.py", "tests/conftest.py")
+        if uses or any("import pytest" in p.read_text(errors="replace") for p in tests):
+            add("test", pre + "pytest -q", 1200)
+        elif tests:
+            py = "uv run python" if pre.startswith("uv") else "poetry run python" if pre else "python3"
+            add("test", f"{py} -m unittest discover -s {tests[0].relative_to(base).parts[0]} -t .", 1200)
+    if has("Gemfile"):
+        langs.append("Ruby")
+        add("test", "bundle exec rspec" if has("spec") else "bundle exec rake test", 1200)
+    if has("composer.json"):
+        langs.append("PHP")
+        add("test", "vendor/bin/phpunit", 1200)
+    if has("mix.exs"):
+        langs.append("Elixir")
+        add("test", "mix test", 1200)
+    if has("pubspec.yaml"):
+        langs.append("Dart")
+        tool = "flutter" if "flutter" in (base / "pubspec.yaml").read_text(errors="replace") else "dart"
+        add("analyze", f"{tool} analyze")
+        add("test", f"{tool} test", 1200)
+    if has("Package.swift"):
+        langs.append("Swift")
+        add("test", "swift test", 1200)
+    if list(base.glob("*.sln")) + list(base.glob("*.csproj")):
+        langs.append("C#")
+        add("test", "dotnet test", 1200)
+
+
+def cmd_start(a):
+    if active_id():
+        raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
+    prof = profile()
+    if not has_git():
+        take_snapshot()
+    base = refs_state()
+    dirty = changed_files()
+    if dirty and not a.allow_dirty:
+        raise Refused("the working tree already has uncommitted changes:\n  " + "\n  ".join(dirty[:30]) +
+                      "\nThe factory would mix its work with them. Ask the user whether to commit or stash "
+                      "them first, or to go on anyway (`--allow-dirty`).")
+    slug = re.sub(r"[^a-z0-9]+", "-", a.title.lower()).strip("-")[:40] or "run"
+    rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + slug
+    d = RUNS / rid
+    for sub in ("evals", "verifier", "judge", "memory", "logs"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    (d / "CLAUDE.md.before").write_text(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
+    save(d / "state.json", {
+        "id": rid, "title": a.title, "session": a.session or "", "started": now(), "phase": "intake",
+        "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
+        "dirty_at_start": dirty, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
+        "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
+    ACTIVE.write_text(rid)
+    Run().log("start", title=a.title)
+    print(f"run {rid} started. Files go in .factory/runs/{rid}/")
+    print(next_step(Run()))
+
+
+def cmd_checks(a):
+    prof, r = profile(), Run()
+    before, results = fingerprint(), []
+    for c in prof["checks"]:
+        log = r.dir / "logs" / f"check-{re.sub(r'[^A-Za-z0-9]+', '-', c['name'])}.log"
+        code, secs = run_cmd(c["run"], c.get("timeout", 600), log)
+        ok = code == c.get("expect_exit", 0)
+        results.append({"name": c["name"], "run": c["run"], "pass": ok, "exit": code, "seconds": secs})
+        print(f"{'PASS' if ok else 'FAIL'}  {c['name']}  ({c['run']}, exit {code}, {secs}s)")
+        if not ok:
+            print("      " + tail(log).replace("\n", "\n      "))
+    if fingerprint() != before:
+        results.append({"name": "checks leave the code alone", "run": "-", "pass": False, "exit": "-", "seconds": 0})
+        print("FAIL  a check changed source files; use check-only commands in .factory/profile.json")
+    res = {"fingerprint": fingerprint(), "at": now(), "results": results}
+    if a.baseline:
+        bad = [c["name"] for c in results if not c["pass"]]
+        if bad and not a.accept_failing:
+            raise Refused("these checks fail before any work: " + ", ".join(bad) + ". Usually the environment is wrong "
+                          "(tool version, missing install). Read the output, then ask the user whether to fix it or go on. "
+                          "Only if they choose to go on, use `checks --baseline --accept-failing`; those checks then "
+                          "can't catch mistakes in this run.")
+        r.s["baseline_checks"] = res
+        if bad:
+            print("Already failing before any work: " + ", ".join(bad) + ". These won't block the run, but report them.")
+    else:
+        r.s["checks"] = res
+    r.save()
+    r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
+
+
+def cmd_diff(a):
+    """The whole change, new files included. Works with and without git."""
+    for rel in changed_files():
+        if a.names:
+            print(rel)
+        elif git("ls-files", "-o", "--", rel):
+            sys.stdout.write(git("diff", "--no-index", "--", "/dev/null", rel, ok=(0, 1)).decode(errors="replace"))
+        else:
+            sys.stdout.write(git("diff", "HEAD", "--", rel).decode(errors="replace"))
+
+
+def broken_checks(r):
+    """Checks that fail now and passed before the run started."""
+    old = {c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]}
+    return [c["name"] for c in (r.s["checks"] or {}).get("results", []) if not c["pass"] and c["name"] not in old]
+
+
+def execute_evals(r, tag):
+    before, results = fingerprint(), []
+    for e in r.evals():
+        if e.get("type", "command") != "command":
+            continue
+        log = r.dir / "logs" / f"eval-{tag}-{e['id']}.log"
+        code, secs = run_cmd(e["run"].replace("{RUN}", r.rel), e.get("timeout", 300), log)
+        ok = code == e.get("expect_exit", 0)
+        results.append({"id": e["id"], "category": e["category"], "pass": ok, "exit": code, "seconds": secs})
+    return {"fingerprint": fingerprint(), "at": now(), "results": results, "tree_changed": fingerprint() != before}
+
+
+def cmd_run_evals(a):
+    r = Run()
+    if not r.s["plan_ok"]:
+        raise Refused("the plan and evals are not accepted yet")
+    r.check_evals_frozen()
+    res = execute_evals(r, f"r{r.s['round']}")
+    for e in res["results"]:
+        print(f"{'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}")
+        if not e["pass"]:
+            print("      " + tail(r.dir / "logs" / f"eval-r{r.s['round']}-{e['id']}.log").replace("\n", "\n      "))
+    if res["tree_changed"]:
+        print("FAIL  an eval changed source files")
+    r.s["evals"] = res
+    r.save()
+    rub = [e["id"] for e in r.evals() if e.get("type") == "rubric"]
+    if rub:
+        print("Rubric evals to grade by reading and running the code: " + ", ".join(rub))
+    r.log("evals", failed=[e["id"] for e in res["results"] if not e["pass"]])
+
+
+def criteria(r):
+    p = r.dir / "requirements.md"
+    return re.findall(r"^\s*[-*]\s*\**(AC\d+)\b", p.read_text(), re.M) if p.exists() else []
+
+
+def cmd_plan_ok(a):
+    r, errs = Run(), []
+    acs, tasks, evals = criteria(r), r.tasks(), r.evals()
+    if not acs:
+        errs.append("requirements.md needs acceptance criteria written as `- AC1: ...`")
+    if not tasks:
+        errs.append("plan.json needs {\"tasks\": [...]}")
+    if not evals:
+        errs.append("evals.json needs {\"evals\": [...]}")
+    ids = [t.get("id") for t in tasks]
+    if len(ids) != len(set(ids)):
+        errs.append("task ids must be unique")
+    for t in tasks:
+        miss = [k for k in ("id", "title", "goal", "files", "done_when") if not t.get(k)]
+        if miss:
+            errs.append(f"task {t.get('id')}: missing {', '.join(miss)}")
+            continue
+        for g in t["files"]:
+            if g.startswith("/") or ".." in g.split("/") or excluded(g.rstrip("/*")) or g in ("*", "**", "**/*"):
+                errs.append(f"task {t['id']}: files entry {g!r} must be a specific path inside the repo, not factory files")
+        for dep in t.get("depends_on", []):
+            if dep not in ids:
+                errs.append(f"task {t['id']}: unknown dependency {dep}")
+    done, left = set(), [t for t in tasks if t.get("id")]
+    while left:
+        ready = [t for t in left if set(t.get("depends_on", [])) <= done]
+        if not ready:
+            errs.append("task dependencies form a cycle: " + ", ".join(str(t["id"]) for t in left))
+            break
+        done |= {t["id"] for t in ready}
+        left = [t for t in left if t not in ready]
+    eids = [e.get("id") for e in evals]
+    if len(eids) != len(set(eids)):
+        errs.append("eval ids must be unique")
+    for e in evals:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(e.get("id", ""))):
+            errs.append(f"eval id {e.get('id')!r}: use letters, digits, - and _")
+        if e.get("category") not in CATEGORIES:
+            errs.append(f"eval {e.get('id')}: category must be one of {', '.join(CATEGORIES)}")
+        if e.get("type", "command") not in ("command", "rubric"):
+            errs.append(f"eval {e.get('id')}: type must be command or rubric")
+        elif not e.get("run" if e.get("type", "command") == "command" else "question"):
+            errs.append(f"eval {e.get('id')}: a command eval needs `run`, a rubric eval needs `question`")
+    for c in CATEGORIES:
+        if not any(e.get("category") == c and e.get("type", "command") == "command" for e in evals):
+            errs.append(f"no command eval in category {c}")
+    for ac in acs:
+        if not any(ac in e.get("covers", []) for e in evals):
+            errs.append(f"{ac} is not covered by any eval")
+        if not any(ac in t.get("covers", []) for t in tasks):
+            errs.append(f"{ac} is not covered by any task")
+    if errs:
+        raise Refused("plan rejected:\n  - " + "\n  - ".join(errs))
+    if r.s["evals_hash"]:
+        r.check_evals_frozen()
+        if all(r.status(t["id"]) == "done" for t in tasks):
+            raise Refused("this is a repair round: add at least one new task to plan.json for the findings")
+    else:
+        res = execute_evals(r, "before")
+        passing = [e["id"] for e in res["results"] if e["pass"]]
+        if res["tree_changed"]:
+            raise Refused("an eval changed source files; evals must leave the repo as they found it")
+        if len(passing) == len(res["results"]) and not r.plan().get("behavior_preserving"):
+            raise Refused("every eval already passes before any code is written, so they can't show that the "
+                          "work was done. Fix them, or for a pure refactor set \"behavior_preserving\": \"why\" in plan.json.")
+        r.s["evals_before"] = res["results"]
+        r.s["evals_hash"] = r.evals_hash()
+        r.s["eval_ids"] = eids
+        print(f"evals frozen. Passing before the work (they guard existing behavior): {', '.join(passing) or 'none'}")
+    r.s["plan_ok"], r.s["phase"] = True, "build"
+    r.save()
+    r.log("plan_ok", tasks=ids)
+    print(f"plan accepted: {len(tasks)} tasks, {len(evals)} evals")
+
+
+def cmd_amend(a):
+    r = Run()
+    if not r.s["evals_hash"]:
+        raise Refused("evals are not frozen yet; just edit them")
+    gone = set(r.s["eval_ids"]) - {e["id"] for e in r.evals()}
+    if gone:
+        raise Refused(f"evals can be corrected but not removed: {', '.join(sorted(gone))}")
+    r.s["evals_hash"], r.s["evals"] = r.evals_hash(), None
+    r.s["eval_ids"] = [e["id"] for e in r.evals()]
+    r.s["records"].pop("judge", None)
+    r.s["amendments"].append({"at": now(), "round": r.s["round"], "reason": a.reason})
+    r.save()
+    r.log("amend_evals", reason=a.reason)
+    print("evals re-frozen; the change will be shown to the user in the report")
+
+
+def cmd_wave(a):
+    r = Run()
+    if not r.s["plan_ok"]:
+        raise Refused("the plan is not accepted yet")
+    if r.in_progress():
+        raise Refused("still in progress: " + ", ".join(t["id"] for t in r.in_progress()))
+    picked, cap = [], profile().get("max_parallel_workers", 3)
+    for t in r.tasks():
+        if r.status(t["id"]) != "todo" or len(picked) >= cap:
+            continue
+        if any(r.status(d) != "done" for d in t.get("depends_on", [])):
+            continue
+        if any(overlap(t["files"], p["files"]) for p in picked):
+            continue
+        picked.append(t)
+    if not picked:
+        raise Refused("no task is ready")
+    for t in picked:
+        r.s["tasks"][t["id"]] = "in_progress"
+    r.save()
+    r.log("wave", tasks=[t["id"] for t in picked])
+    print("Launch one factory-worker per task, all in one message:")
+    for t in picked:
+        print(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})")
+
+
+def cmd_task_done(a):
+    r = Run()
+    for tid in a.ids:
+        if r.status(tid) != "in_progress":
+            raise Refused(f"{tid} is {r.status(tid)}, not in progress")
+    for tid in a.ids:
+        r.s["tasks"][tid] = "done"
+    if not r.in_progress():
+        allowed = [g for t in r.tasks() for g in t["files"]]
+        stray = [f for f in changed_files() if f not in r.s["dirty_at_start"] and not owns(allowed, f)]
+        if stray:
+            r.log("stray_files", files=stray)
+            print("Files changed that no task owns (the verifier must look at these): " + ", ".join(stray))
+    r.save()
+    print(next_step(r))
+
+
+def cmd_record(a):
+    r = Run()
+    fp, rep = fingerprint(), r.dir / a.who
+    if a.who == "memory":
+        check_memory(r)
+        r.s["records"]["memory"] = {"verdict": "DONE", "fingerprint": fp, "round": r.s["round"], "at": now()}
+        r.save()
+        print("memory recorded")
+        return
+    r.check_untouched()
+    if not (rep / "report.md").exists():
+        raise Refused(f"write your report to {r.rel}/{a.who}/report.md first")
+    if a.verdict == "PASS":
+        if a.who == "verifier":
+            if not r.s["checks"] or r.s["checks"]["fingerprint"] != fp:
+                raise Refused("run `factory.py checks` on the current code first")
+            if broken_checks(r):
+                raise Refused("PASS refused, these checks fail: " + ", ".join(broken_checks(r)))
+        else:
+            judge_gate(r, fp)
+    text = (rep / "report.md").read_text()
+    (rep / f"report-round{r.s['round']}.md").write_text(text)
+    r.s["records"][a.who] = {"verdict": a.verdict, "fingerprint": fp, "round": r.s["round"], "at": now()}
+    r.save()
+    r.log("verdict", who=a.who, verdict=a.verdict, round=r.s["round"])
+    print(f"{a.who}: {a.verdict} recorded for code {fp}")
+
+
+def judge_gate(r, fp):
+    r.check_evals_frozen()
+    v = r.record("verifier")
+    if not v or v["verdict"] != "PASS":
+        raise Refused("the verifier has not passed the current code")
+    ev = r.s["evals"]
+    if not ev or ev["fingerprint"] != fp:
+        raise Refused("run `factory.py run-evals` on the current code first")
+    if ev["tree_changed"]:
+        raise Refused("PASS refused, an eval changed source files")
+    ran = {e["id"]: e["pass"] for e in ev["results"]}
+    g = load(r.dir / "judge" / "grades.json", {}) or {}
+    rub = {x["id"]: x for x in g.get("rubric", [])}
+    req = {x["id"]: x for x in g.get("requirements", [])}
+    bad = []
+    for e in r.evals():
+        if e.get("type", "command") == "command":
+            if not ran.get(e["id"]):
+                bad.append(f"eval {e['id']} {'failed' if e['id'] in ran else 'was not run'}")
+        elif not (rub.get(e["id"], {}).get("pass") is True and rub[e["id"]].get("evidence")):
+            bad.append(f"rubric {e['id']} not passed with evidence in grades.json")
+    for ac in criteria(r):
+        if not (req.get(ac, {}).get("met") is True and req[ac].get("evidence")):
+            bad.append(f"{ac} not marked met with evidence in grades.json")
+    if bad:
+        raise Refused("PASS refused:\n  - " + "\n  - ".join(bad))
+
+
+def split_rules(text):
+    if text.count(RULES_START) != 1 or text.count(RULES_END) != 1:
+        return None
+    a, rest = text.split(RULES_START)
+    if RULES_END not in rest:
+        return None
+    mid, b = rest.split(RULES_END)
+    return a, mid, b
+
+
+def check_memory(r):
+    cur = split_rules(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
+    if not cur:
+        raise Refused(f"CLAUDE.md must hold {RULES_START} and {RULES_END} exactly once, in that order")
+    old = split_rules((r.dir / "CLAUDE.md.before").read_text())
+    if old and (old[0], old[2]) != (cur[0], cur[2]):
+        raise Refused("only the text between the factory rules markers may change; restore the rest")
+    rules = [x for x in cur[1].splitlines() if x.strip().startswith("- ")]
+    if len(rules) > 40:
+        raise Refused(f"{len(rules)} learned rules; merge or drop until there are 40 or fewer")
+    if not (r.dir / "memory" / "report.md").exists():
+        raise Refused(f"write {r.rel}/memory/report.md first (root causes, and which rules you added or why none)")
+
+
+def cmd_rework(a):
+    r = Run()
+    failed = [w for w in ("verifier", "judge") if (r.record(w) or {}).get("verdict") == "FAIL"]
+    if not failed and not a.reason:
+        raise Refused("nothing has failed on the current code; pass --reason if a worker is blocked")
+    if r.s["round"] >= r.s["max_rounds"]:
+        raise Refused(f"all {r.s['max_rounds']} repair rounds are used. Run factory-memory, then `abort --reason ...`.")
+    r.s["round"] += 1
+    r.s["plan_ok"], r.s["phase"] = False, "repair"
+    for t in r.in_progress():
+        r.s["tasks"][t["id"]] = "todo"
+    r.s["last_failure"] = a.reason or "FAIL from " + " and ".join(failed)
+    r.save()
+    r.log("rework", round=r.s["round"], reason=r.s["last_failure"])
+    print(next_step(r))
+
+
+def cmd_wait(a):
+    r = Run()
+    r.s["waiting"] = a.question
+    r.save()
+    r.log("needs_input", question=a.question)
+    print("paused. Ask the user now; run `resume` once they answer.")
+
+
+def cmd_resume(a):
+    r = Run()
+    r.s["waiting"] = None
+    if a.session:
+        r.s["session"] = a.session
+    r.save()
+    print(next_step(r))
+
+
+def close(r, phase, headline):
+    files = changed_files()
+    ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
+    before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
+    g = {x["id"]: x for x in (load(r.dir / "judge" / "grades.json", {}) or {}).get("rubric", [])}
+    mark = lambda ok: "pass" if ok else "FAIL" if ok is False else "not run"
+    L = [f"# {r.s['title']}", "", headline, "", f"- Run: `{r.id}`", f"- Repair rounds used: {r.s['round']}",
+         f"- Code fingerprint: `{fingerprint()}`", "- " + (f"Branch: `{r.s['baseline']['branch']}`, nothing committed or pushed"
+                  if has_git() else "This folder has no git. See the change with `python3 .factory/factory.py diff`"), "",
+         "## Files changed", ""] + [f"- `{f}`" + (" (already changed before the run)" if f in r.s["dirty_at_start"] else "") for f in files]
+    L += ["", "## Checks", ""] + [f"- {c['name']}: {mark(c['pass'])}" for c in (r.s["checks"] or {}).get("results", [])]
+    was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
+    if was:
+        L += ["", "Already failing before the run: " + ", ".join(was)]
+    L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
+    for e in r.evals():
+        if e.get("type", "command") == "command":
+            L.append(f"| {e['id']} | {e['category']} | {mark(before.get(e['id']))} | {mark(ev.get(e['id'], {}).get('pass'))} |")
+        else:
+            L.append(f"| {e['id']} (rubric) | {e['category']} | - | {mark(g.get(e['id'], {}).get('pass'))} |")
+    if r.s["amendments"]:
+        L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
+    old = split_rules((r.dir / "CLAUDE.md.before").read_text())
+    cur = split_rules(CLAUDE_MD.read_text()) if CLAUDE_MD.exists() else None
+    new = [x for x in (cur[1] if cur else "").splitlines() if x.startswith("- ") and x not in (old[1] if old else "")]
+    L += ["", "## Rules added to CLAUDE.md", ""] + (new or ["None"])
+    (r.dir / "report.md").write_text("\n".join(L) + "\n")
+    r.s["phase"], r.s["finished"], r.s["final_fingerprint"] = phase, now(), fingerprint()
+    r.save()
+    r.log(phase)
+    ACTIVE.write_text("")
+    print("\n".join(L))
+    print(f"\nFull report: {r.rel}/report.md")
+
+
+def cmd_finish(a):
+    r = Run()
+    r.check_untouched()
+    r.check_evals_frozen()
+    left = [t["id"] for t in r.tasks() if r.status(t["id"]) != "done"]
+    if left or not r.s["plan_ok"]:
+        raise Refused("tasks not finished: " + ", ".join(left))
+    for who in ("verifier", "judge"):
+        if (r.record(who) or {}).get("verdict") != "PASS":
+            raise Refused(f"{who} has not passed the code as it is now")
+    if broken_checks(r):
+        raise Refused("checks fail: " + ", ".join(broken_checks(r)))
+    judge_gate(r, fingerprint())
+    if (r.s["records"].get("memory") or {}).get("round") != r.s["round"]:
+        raise Refused("factory-memory has not run for this round")
+    check_memory(r)
+    close(r, "done", "**Verified and judged. Ready for your review.**")
+
+
+def cmd_abort(a):
+    r = Run()
+    close(r, "stopped", f"**Stopped, not finished:** {a.reason}")
+
+
+def next_step(r):
+    """The one thing the conductor should do now. Safe to call at any time."""
+    s, d = r.s, r.rel
+    head = f"[factory {r.id} | round {s['round']}/{s['max_rounds']}] NEXT: "
+    if s["waiting"]:
+        return head + f"waiting for the user: {s['waiting']}. After the answer, run `resume`."
+    if not criteria(r):
+        return head + f"collect the requirements and write {d}/requirements.md with criteria as `- AC1: ...`"
+    if not s["baseline_checks"]:
+        return head + "run `python3 .factory/factory.py checks --baseline`"
+    if not s["plan_ok"]:
+        if s["round"]:
+            return head + (f"launch factory-orchestrator to add repair tasks to {d}/plan.json. Reason: "
+                           f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
+        return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json from {d}/requirements.md"
+    if r.in_progress():
+        return head + ("workers own " + ", ".join(t["id"] for t in r.in_progress()) +
+                       ". When a worker reports it finished, run `task-done <id>`; if it is blocked, `rework --reason ...`")
+    if any(r.status(t["id"]) != "done" for t in r.tasks()):
+        return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
+    spent = s["round"] >= s["max_rounds"]
+    for who in ("verifier", "judge"):
+        rec = r.record(who)
+        if not rec:
+            return head + f"launch factory-{who}"
+        if rec["verdict"] == "FAIL":
+            if not spent:
+                return head + "run `python3 .factory/factory.py rework`"
+            if (s["records"].get("memory") or {}).get("round") != s["round"]:
+                return head + "repair rounds are used up. Launch factory-memory, then abort"
+            return head + "run `python3 .factory/factory.py abort --reason \"...\"` and tell the user what still fails"
+    if (s["records"].get("memory") or {}).get("round") != s["round"]:
+        return head + "launch factory-memory"
+    return head + "run `python3 .factory/factory.py finish` and give the user its summary"
+
+
+def cmd_next(a):
+    print(next_step(Run()))
+
+
+def cmd_status(a):
+    if active_id():
+        r = Run()
+        print(next_step(r))
+        for t in r.tasks():
+            print(f"  {r.status(t['id']):12} {t['id']}  {t['title']}")
+        return
+    done = sorted(p for p in RUNS.glob("*/state.json")) if RUNS.exists() else []
+    if not done:
+        print("no factory runs yet")
+        return
+    s = load(done[-1])
+    same = s.get("final_fingerprint") == fingerprint()
+    print(f"last run {s['id']}: {s['phase']}. The code " +
+          ("is exactly what that run left." if same else "has changed since (edited, committed or reverted)."))
+
+
+# ---------------------------------------------------------------- hooks
+
+GIT_READ = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe",
+            "cat-file", "merge-base", "rev-list", "shortlog", "for-each-ref", "check-ignore", "diff-tree",
+            "diff-index", "name-rev", "show-ref", "whatchanged", "version", "--version", "help"}
+SHIP = re.compile(
+    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:publish|version|unpublish|deprecate)\b|\bgh\s+(?:pr|release|repo|workflow|api|issue)\b"
+    r"(?!\s+(?:view|list|status|diff|checks)\b)|\b(?:docker|podman)\s+push\b|\bterraform\s+(?:apply|destroy|import)\b"
+    r"|\bkubectl\s+(?!get\b|describe\b|logs\b|version\b|config\b)\w+|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
+    r"|\bmvnw?\b[^;&|]*\b(?:deploy|release:\w+)\b|\bgradlew?\b[^;&|]*\bpublish\w*|\bcargo\s+publish\b|\btwine\s+upload\b")
+GIT = re.compile(r"(?:^|[\s;&|()`\"'/{])git((?:\s+(?:-[Cc]\s+(?:\"[^\"]*\"|'[^']*'|\S+)|--?[\w-]+(?:=\S+)?))*)\s+([\w-]+)([^;&|\n)]*)")
+READ_VERBS = {"get", "list", "search", "fetch", "lookup", "read", "query", "find", "describe", "view", "resolve"}
+VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", "linear", "notion", "atlassian", "sentry"}
+STAGES = {"plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator", "record verifier": "factory-verifier",
+          "record judge": "factory-judge", "record memory": "factory-memory"}
+CONDUCTOR = {"start", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
+
+
+def mcp_reads(tool):
+    words = [w.lower() for w in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+", tool.split("__")[-1])]
+    while words and words[0] in VENDORS:
+        words = words[1:]
+    return bool(words) and words[0] in READ_VERBS
+
+
+def git_problem(cmd):
+    for m in GIT.finditer(cmd):
+        sub, rest = m.group(2), m.group(3).strip()
+        if sub in GIT_READ:
+            if re.search(r"(?:^|\s)(?:--output\b|-O\b)", rest):
+                return "git " + sub + " --output"
+            continue
+        if sub == "branch" and re.fullmatch(r"(?:--show-current|-a|-r|-v+|--list.*)?", rest):
+            continue
+        if sub == "worktree" and rest.startswith("list"):
+            continue
+        if sub == "stash" and rest.split(" ")[0] in ("list", "show"):
+            continue
+        return "git " + sub
+    return None
+
+
+def rel_to_root(p, cwd):
+    q = Path(p).expanduser()
+    q = Path(os.path.realpath(q if q.is_absolute() else Path(cwd or ROOT) / q))
+    try:
+        return q.relative_to(ROOT).as_posix()
+    except ValueError:
+        return None
+
+
+def in_temp(p):
+    q = os.path.realpath(os.path.expanduser(p))
+    temps = {os.path.realpath(x) for x in ("/tmp", "/private/tmp", tempfile.gettempdir())}
+    return any(q.startswith(t + "/") for t in temps)
+
+
+def judge_call(data, r):
+    """Reason to deny this tool call, or None."""
+    tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
+    who = data.get("agent_type") if data.get("agent_id") else None
+    cwd = data.get("cwd")
+    rundir = (r.rel + "/") if r else None
+
+    if tool.startswith("mcp__"):
+        if not mcp_reads(tool):
+            return (f"{tool} may change something outside this repo. During a factory run connectors are read-only. "
+                    "Put what you wanted to do in the final summary for the user.")
+        return None
+
+    if tool in ("Bash", "PowerShell"):
+        cmd = inp.get("command", "")
+        g = git_problem(cmd)
+        if g:
+            return (f"`{g}` is off during a factory run: the user reviews, commits and pushes themselves. "
+                    "Leave the changes in the working tree. Read-only git (status, diff, log, show) works.")
+        if SHIP.search(cmd):
+            return "publishing, releasing and deploying are off during a factory run; the user does those."
+        for m in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", cmd):
+            key = m.group(1) if m.group(1) != "record" else f"record {m.group(2)}"
+            if key in STAGES and who != STAGES[key]:
+                return f"only {STAGES[key]} may run `factory.py {key}`. Launch that agent."
+            if key in CONDUCTOR and who:
+                return f"only the main session may run `factory.py {key}`. Report back instead."
+            if key == "run-evals" and who == "factory-worker":
+                return "workers don't see or run the evals; work from the task and the acceptance criteria."
+        if who == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", cmd):
+            return "workers don't see the evals; work from the task and the acceptance criteria."
+        if (re.search(r"\.factory/(?:factory\.py|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
+                and re.search(r"(?:^|[^<>=0-9-])>{1,2}\s*\S*(?:\.factory|\.claude|state\.json)|\btee\b|\bsed\s+-i|\b(?:rm|mv|cp|truncate|chmod)\s", cmd)):
+            return "the factory's own files can't be changed during a run."
+        return None
+
+    path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
+    rel = rel_to_root(path, cwd) if path else ""
+
+    if tool in ("Read", "Grep", "Glob"):
+        if who == "factory-worker" and rel is not None and (rel + "/").startswith(".factory/"):
+            if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|plan\.json|verifier/report[^/]*\.md))", rel)):
+                return "workers don't see the evals; read requirements.md, plan.json or the verifier report."
+        return None
+
+    if tool in ("Edit", "Write", "NotebookEdit"):
+        if rel is None:
+            return None if in_temp(path) else f"{path} is outside this repo."
+        if not r:
+            return "there is no active factory run, so factory agents can't write."
+        sub = rel[len(rundir):] if rel.startswith(rundir) else None
+        if sub == "state.json":
+            return "state.json is written by factory.py only."
+        if who == "factory-worker":
+            globs = [g for t in r.in_progress() for g in t["files"]]
+            if owns(globs, rel):
+                return None
+            return (f"{rel} is not owned by a task in this wave (owned: {', '.join(globs) or 'nothing'}). If the task "
+                    "can't be done without it, stop and report BLOCKED with the file and the reason.")
+        if who == "factory-memory":
+            ok = rel == "CLAUDE.md" or (sub or "").startswith("memory/")
+        elif who == "factory-orchestrator":
+            ok = sub in ("plan.json", "evals.json") or (sub or "").startswith("evals/")
+        elif who in ("factory-verifier", "factory-judge"):
+            ok = (sub or "").startswith(who.split("-")[1] + "/")
+        elif who is None:
+            ok = sub == "requirements.md"
+        else:
+            ok = False
+        if not ok:
+            return f"{who or 'the main session'} doesn't write {rel} during a factory run. Hand it to the agent whose job it is."
+    return None
+
+
+def cmd_hook(a):
+    data = json.load(sys.stdin)
+    r = Run() if active_id() else None
+    ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
+    # Another session in the same repo is left alone.
+    mine = bool(r) and (not r.s["session"] or r.s["session"] == data.get("session_id"))
+    if not (ours or mine):
+        return
+    if a.event == "pre":
+        why = judge_call(data, r)
+        if why:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                     "permissionDecisionReason": "[factory] " + why}}))
+    elif a.event == "stop" and mine:
+        busy = any(t.get("status") in ("running", "pending", "in_progress") for t in data.get("background_tasks") or [])
+        if not r.s["waiting"] and not busy:
+            print(json.dumps({"decision": "block", "reason": next_step(r) +
+                              "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input \"question\"` and ask."}))
+    elif a.event == "subagent-stop" and r and not data.get("stop_hook_active"):
+        who = data.get("agent_type", "")
+        need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok"),
+                "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
+                "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
+                "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory")}
+        if who in need and not need[who][0]:
+            print(json.dumps({"decision": "block", "reason": f"[factory] Your result isn't recorded. Finish, then run "
+                              f"`python3 .factory/factory.py {need[who][1]}`. If you can't, say exactly why."}))
+
+
+# ---------------------------------------------------------------- entry
+
+def main():
+    p = argparse.ArgumentParser(prog="factory.py", description="Software factory engine")
+    s = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help, *args):
+        q = s.add_parser(name, help=help)
+        for names, kw in args:
+            q.add_argument(*names, **kw)
+        q.set_defaults(fn=fn)
+
+    reason = (["--reason"], {"required": True})
+    add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
+    add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
+        (["--allow-dirty"], {"action": "store_true"}))
+    add("next", cmd_next, "print the next step")
+    add("status", cmd_status, "show the run and its tasks")
+    add("checks", cmd_checks, "run the repo's own checks", (["--baseline"], {"action": "store_true"}),
+        (["--accept-failing"], {"action": "store_true"}))
+    add("diff", cmd_diff, "show every change against the baseline", (["--names"], {"action": "store_true"}))
+    add("plan-ok", cmd_plan_ok, "validate the plan and freeze the evals")
+    add("amend-evals", cmd_amend, "correct a wrong eval, on the record", reason)
+    add("wave", cmd_wave, "claim the next tasks that can run in parallel")
+    add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
+    add("run-evals", cmd_run_evals, "run every command eval")
+    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["verifier", "judge", "memory"]}),
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL"]}))
+    add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
+    add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
+    add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
+    add("finish", cmd_finish, "final gate and report")
+    add("abort", cmd_abort, "stop the run, leave the code", reason)
+    add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "stop", "subagent-stop"]}))
+    a = p.parse_args()
+    if a.cmd == "record" and a.who != "memory" and not a.verdict:
+        p.error("record verifier|judge needs PASS or FAIL")
+    try:
+        a.fn(a)
+    except Refused as e:
+        # In the pre hook, exit 2 blocks the call, so a broken run fails closed.
+        print(f"factory: {e}", file=sys.stderr)
+        sys.exit(1 if a.cmd != "hook" else 2 if a.event == "pre" else 0)
+    except Exception as e:
+        if a.cmd != "hook":
+            raise
+        print(f"factory hook failed: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2 if a.event == "pre" and active_id() else 0)
+
+
+if __name__ == "__main__":
+    main()
