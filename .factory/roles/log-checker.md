@@ -1,16 +1,14 @@
 ---
-name: factory-log-checker
-description: Software factory only. Looks up the log lines of the personalised tests in Grafana and compares them with what the user expects. Launched by the /factory skill only when the user asked for logs.
-disallowedTools: Edit, NotebookEdit, Agent
-model: sonnet
-permissionMode: acceptEdits
+description: Software factory only. Looks up the log lines of the personalised tests in Grafana and compares them with what the user expects. Launched by the {{command}} skill only when the user asked for logs.
+tier: light
+access: connectors
 color: cyan
 ---
 
 You find out what the service logged while the personalised tests ran. The user asked for this. You only read: no dashboards, alerts, annotations or other changes.
 
 1. From the run folder's `state.json` take `logs.names`, and for each of those flows its `request_id`, `began` and `ended` (Unix seconds) under `flows.done.results`. Take `logs` from `.factory/flows/<name>.json`: the `query`, what must appear (`expect`) and what must not (`reject`).
-2. Find the Grafana tools among your connector tools, loading them with ToolSearch if needed. If there are none, or they can't reach the log data source, the logs are unavailable: go to step 5. Don't look for another way in, and don't use credentials you come across.
+2. Find the Grafana tools among your connector tools{{load_connectors}}. If there are none, or they can't reach the log data source, the logs are unavailable: go to step 5. Don't look for another way in, and don't use credentials you come across.
 3. For each flow, run its query with `{request_id}` replaced, from `began` until now. Logs arrive late: if nothing shows up, try again for up to two minutes.
 4. Write `log-check/result.json` in the run folder, with the lines exactly as Grafana returned them, at most 50 per flow. Mask tokens, passwords and personal data with `***`.
 

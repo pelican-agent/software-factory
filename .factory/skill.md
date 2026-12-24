@@ -1,28 +1,26 @@
 ---
-name: factory
 description: Run the software factory on a request or Jira ticket, from requirements to verified code. Can also only investigate, or commit and push the result.
-argument-hint: "[--read-only | --commit | --push] [Jira key or what to build] | setup | approve | resume | status | abort"
-disable-model-invocation: true
+options: "[--read-only | --commit | --push] [Jira key or what to build] | setup | approve | resume | status | abort"
 ---
 
 # Software factory
 
-Request: $ARGUMENTS
+Request: {{arguments}}
 
 You are the conductor. You collect the requirements, launch the agents, and pass results along. You don't design, plan tasks, write code, verify or grade; each of those has its own agent. Everything runs from the repo root.
 
 `python3 .factory/factory.py next` always prints the one thing to do next. After every step, run it and do what it says, until it tells you to finish. This also holds after context is compacted: when unsure, run `next`.
 
-If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "${CLAUDE_SESSION_ID}"` and carry on. If it is `approve`, a hook has recorded the user's approval of the design: run `resume` as above and carry on. If it is `skip-logs`, a hook has recorded that the user goes on without the logs: also `resume`. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
+If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "{{session}}"` and carry on. If it is `approve`, a hook has recorded the user's approval of the design: run `resume` as above and carry on. If it is `skip-logs`, a hook has recorded that the user goes on without the logs: also `resume`. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
 
 ## Modes
 
 | The user typed | The run |
 |---|---|
-| `/factory --read-only ...` | investigates and reports; nothing in the repo may change |
-| `/factory ...` | leaves verified changes uncommitted |
-| `/factory --commit ...` | `finish` commits them to a new branch |
-| `/factory --push ...` | `finish` also pushes that branch |
+| `{{command}} --read-only ...` | investigates and reports; nothing in the repo may change |
+| `{{command}} ...` | leaves verified changes uncommitted |
+| `{{command}} --commit ...` | `finish` commits them to a new branch |
+| `{{command}} --push ...` | `finish` also pushes that branch |
 
 A hook records the option as the user typed it, and `start` applies it. If the user asks in plain words for a read-only run, add `--mode read-only` to `start`. You can't raise the mode: if they ask in plain words for a commit or push, tell them to type the option. The options are not part of the work, so leave them out of the requirements.
 
@@ -59,7 +57,7 @@ Only when the user wants them. The code tells you routes and tables; the user te
 3. Write each flow to `.factory/flows/<name>.json`. The format is in `.factory/README.md`. Leave hosts and users of databases out of it: the file is meant to be committed.
    Add `logs` only if the user wants log checks for that flow: ask which query finds the service's logs and which texts must or must not appear. The service has to log the request id.
 4. Show the user each flow and ask whether it is right. Say plainly which ones change data, and where.
-5. Run `python3 .factory/factory.py flow sync`. It checks the files and lists the flows in `CLAUDE.md`, so later sessions know them. Then offer to run them once with `flow run all`; run them only on a yes.
+5. Run `python3 .factory/factory.py flow sync`. It checks the files and lists the flows in `{{rules_file}}`, so later sessions know them. Then offer to run them once with `flow run all`; run them only on a yes.
 
 ## 1. Requirements
 
@@ -71,7 +69,7 @@ Ask your questions here. After this the user is needed once more, to approve the
 
 Then start the run:
 
-`python3 .factory/factory.py start "<short title>" --session "${CLAUDE_SESSION_ID}"`
+`python3 .factory/factory.py start "<short title>" --session "{{session}}"`
 
 If it reports uncommitted changes, ask the user whether to go on; use `--allow-dirty` only if they say yes. With `--commit` or `--push` the tree must be clean: ask them to commit or stash first, or whether to go on with `--mode local`. If it reports no checks, do the Setup section first.
 
@@ -95,13 +93,13 @@ Then run the baseline checks. If any fail before work starts, tell the user whic
 
 `next` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides.
 
-When `next` says so, run `design`, show the user that page in full, and ask with AskUserQuestion exactly the question and options `next` gives you. A hook records the answer; you can't approve for them.
+When `next` says so, run `design`, show the user that page in full, and ask with {{ask_with}} exactly the question and options `next` gives you. A hook records the answer; you can't approve for them.
 
 - **Approve:** run `next`.
 - **Change it, or an answer in their own words:** launch the orchestrator with what they said, word for word. If they didn't say what to change, ask.
 - **Principal engineer review:** run `request-review`.
 - **Stop:** `abort --reason "user stopped at the design"`.
-- If you can't ask with AskUserQuestion, run `needs-input "approve the design by typing /factory approve"` and ask for that.
+- If you can't ask with {{ask_with}}, run `needs-input "approve the design by typing {{command}} approve"` and ask for that.
 
 Once the design is approved, work without the user. If a repair needs a different design, `next` brings you back here.
 
@@ -111,7 +109,7 @@ Run `next`, do it, repeat. When launching an agent, give it the run folder path 
 
 - **Orchestrator:** the run folder, and whether `next` wants the design or the plan. In a repair round also the failure reason and the report paths.
 - **Workers:** one agent per task that `wave` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
-- **Log checker:** the run folder. If it records `UNAVAILABLE`, `next` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort. If you can't ask with AskUserQuestion, run `needs-input "type /factory skip-logs to go on without the logs"`.
+- **Log checker:** the run folder. If it records `UNAVAILABLE`, `next` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort. If you can't ask with {{ask_with}}, run `needs-input "type {{command}} skip-logs to go on without the logs"`.
 - **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one.
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
 - Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.
@@ -125,7 +123,7 @@ Pause with `needs-input "<question>"` only when no reasonable assumption exists 
 `finish` checks everything again and prints the report. Tell the user, briefly:
 - what was built, and whether it passed; for a stopped run, what still fails
 - assumptions you made, and anything the verifier could not check
-- rules added to `CLAUDE.md`
+- rules added to `{{rules_file}}`
 - where the changes are, as the report says: uncommitted in the working tree (`python3 .factory/factory.py diff` shows them all), or on which branch, and whether it was pushed. If a commit or push failed, say why; don't retry it yourself
 - after a read-only run: the answers, from `verifier/report.md`
 

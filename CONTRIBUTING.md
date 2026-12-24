@@ -48,7 +48,8 @@ python3 tests/test_modes.py Shipping
 | `.factory/paths.py` | Worktrees and file patterns |
 | `.factory/flows.py` | Personalised API and database tests |
 | `.factory/attach.sh` | Installs or updates the factory in a project |
-| `.claude/agents/`, `.claude/skills/` | What each agent is told to do |
+| `.factory/roles/`, `.factory/skill.md` | What each agent and the factory command are told to do. Words that differ between coding tools stand in `{{braces}}`. |
+| `.factory/sources.py` | Reads those files; the adapter turns them into the tool's own |
 | `tests/` | `support.py` plays the agents' part in a run |
 
 ## What a good change looks like

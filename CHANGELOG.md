@@ -14,6 +14,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Changed
 
+- Agent and command prompts now live in `.factory/roles/` and `.factory/skill.md`. The files in `.claude/` are generated from them with `python3 .factory/factory.py generate`.
 - Workers follow explicit standards for simplicity, naming and docstrings.
 - Acceptance criteria and checks are frozen during a run, together with the evals.
 - A report counts only for the code it names.

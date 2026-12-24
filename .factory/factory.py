@@ -26,6 +26,7 @@ import guard
 from adapters import tool
 from flows import FlowProblem, stop_group
 from paths import ROOT, checkouts, overlap, owns
+from sources import SourceProblem, read_roles, read_skill
 
 FDIR = ROOT / ".factory"
 RUNS = FDIR / "runs"
@@ -411,6 +412,26 @@ def is_project(d):
 
 def children(d):
     return sorted(x for x in d.iterdir() if x.is_dir() and not x.name.startswith(".") and x.name not in SKIP_DIRS)
+
+
+def cmd_generate(a):
+    """Write the agents and the factory command as files the coding tool loads."""
+    if active_id():
+        raise Refused(f"run {active_id()} is active; its agents can't change during it")
+    files = [tool.agent_file(role) for role in read_roles(tool.WORDS)] + [tool.skill_file(read_skill(tool.WORDS))]
+    written, kept = [], []
+    for rel, text in files:
+        path = ROOT / rel
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            continue
+        if path.exists() and a.keep:
+            kept.append(rel)
+            continue
+        write_atomic(path, text)
+        written.append(rel)
+    print(f"{len(files)} files for {tool.NAME}: {len(written)} written, {len(files) - len(written)} left as they were")
+    if kept:
+        print("different from .factory/roles and .factory/skill.md, and not overwritten: " + ", ".join(kept))
 
 
 def cmd_init(a):
@@ -1718,6 +1739,8 @@ def main():
 
     reason = (["--reason"], {"required": True})
     add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
+    add("generate", cmd_generate, f"write the agents and the command for {tool.NAME} from their sources",
+        (["--keep"], {"action": "store_true", "help": "leave files alone that exist and differ"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
@@ -1755,7 +1778,7 @@ def main():
         p.error("only logs can be UNAVAILABLE")
     try:
         a.fn(a)
-    except (Refused, FlowProblem) as e:
+    except (Refused, FlowProblem, SourceProblem) as e:
         # In the pre hook, exit 2 blocks the call, so a broken run fails closed.
         print(f"factory: {e}", file=sys.stderr)
         sys.exit(1 if a.cmd != "hook" else 2 if a.event == "pre" else 0)

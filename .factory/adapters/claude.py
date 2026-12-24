@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
-"""Claude Code: what its hooks send, and what they expect back."""
+"""Claude Code: what its hooks send and expect back, and the files it loads."""
 import json
 import re
 
@@ -11,11 +11,16 @@ FOLDER = ".claude"
 # What it loads from the project: settings with the hooks, agents and skills.
 OWN_FILES = re.compile(r"(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills)[^/]*(?:/.*)?)?)?$")
 ASK_WITH = "AskUserQuestion"
+WORDS = {"command": "/factory", "arguments": "$ARGUMENTS", "session": "${CLAUDE_SESSION_ID}", "ask_with": ASK_WITH,
+         "rules_file": "CLAUDE.md", "load_connectors": ", loading them with ToolSearch if needed"}
 
 ACTIONS = {"Bash": "shell", "PowerShell": "shell", "Read": "read", "Grep": "search", "Glob": "search",
            "Edit": "edit", "Write": "edit", "NotebookEdit": "edit", ASK_WITH: "question",
            # The desktop app's own tools for its progress list and next-step box.
            "mcp__ccd_turn__update_plan": "display", "mcp__ccd_turn__wrap_up": "display"}
+MODELS = {"strongest": "opus", "session": "inherit", "light": "sonnet"}
+TOOLS = {"report": "tools: Read, Grep, Glob, Bash, Write", "edit": "tools: Read, Grep, Glob, Edit, Write, Bash",
+         "connectors": "disallowedTools: Edit, NotebookEdit, Agent"}  # without `tools` an agent also gets the connectors
 HOOK_NAMES = {"before_tool": "PreToolUse", "after_question": "PostToolUse", "user_command": "UserPromptExpansion"}
 
 
@@ -59,3 +64,24 @@ def add_note(kind, note):
 def hold(reason):
     """Stop a typed command from running, or an agent from finishing."""
     return json.dumps({"decision": "block", "reason": reason})
+
+
+def with_header(source, lines):
+    """A Markdown file with a YAML header. Claude Code silently skips a file whose header it can't read."""
+    note = f"# Generated from {source.origin}. Edit that file and run `python3 .factory/factory.py generate`."
+    return "\n".join(["---", note, *lines, "---", ""]) + source.body
+
+
+def agent_file(role):
+    header = role.header
+    lines = [f"name: {role.name}", f"description: {header['description']}", TOOLS[header["access"]], f"model: {MODELS[header['tier']]}"]
+    lines += [f"effort: {header['effort']}"] if "effort" in header else []
+    lines += ["permissionMode: acceptEdits"]
+    lines += [f"color: {header['color']}"] if "color" in header else []
+    return f"{FOLDER}/agents/{role.name}.md", with_header(role, lines)
+
+
+def skill_file(skill):
+    lines = [f"name: {skill.name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
+             "disable-model-invocation: true"]
+    return f"{FOLDER}/skills/{skill.name}/SKILL.md", with_header(skill, lines)
