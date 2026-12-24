@@ -19,13 +19,18 @@ JUDGE = ".claude/agents/factory-judge.md"
 class Sources(unittest.TestCase):
     def test_sources_name_no_coding_tool(self):
         tool_words = re.compile(r"Claude|CLAUDE|\bOpus\b|\bSonnet\b|AskUserQuestion|ToolSearch|\$ARGUMENTS|(?<![\w.])/factory\b(?!\.py)")
-        for path in [*(KIT / ".factory/roles").glob("*.md"), KIT / ".factory/skill.md"]:
+        for path in [*(KIT / ".factory/roles").glob("*.md"), KIT / ".factory/skill.md", KIT / ".factory/writing.md"]:
             found = [f"{number}: {line}" for number, line in enumerate(path.read_text().splitlines(), 1) if tool_words.search(line)]
             self.assertEqual(found, [], path.name)
 
     def test_every_agent_the_engine_knows_has_a_role(self):
         self.assertEqual({role.name for role in read_roles(tool.WORDS)}, ROLES)
         self.assertLessEqual({*guard.STAGES.values(), *guard.REPORT_FOLDERS}, ROLES)
+
+    def test_everyone_who_writes_for_others_gets_the_writing_rules(self):
+        rules = (KIT / ".factory/writing.md").read_text().strip()
+        without = [source.name for source in [*read_roles(tool.WORDS), read_skill(tool.WORDS)] if source.body.count(rules) != 1]
+        self.assertEqual(without, ["factory-worker"])  # it writes code and replies in one line
 
     def test_agents_that_judge_use_the_strongest_model_and_cannot_edit(self):
         roles = {role.name: role.header for role in read_roles(tool.WORDS)}
@@ -88,6 +93,11 @@ class Generating(FactoryTest):
         self.assertIn("1 written", self.factory("generate"))
         self.assertIn("\nmodel: sonnet\n", (self.repo / JUDGE).read_text())
 
+    def test_edited_writing_rules_reach_every_agent_that_has_them(self):
+        (self.repo / ".factory/writing.md").write_text("- Write in haiku.\n")
+        self.assertIn("7 written", self.factory("generate"))
+        self.assertIn("\n- Write in haiku.\n", (self.repo / JUDGE).read_text())
+
     def test_setup_keeps_agent_files_the_user_edited(self):
         self.write(JUDGE, "my own judge\n")
         (self.repo / ".claude/agents/factory-memory.md").unlink()
@@ -111,6 +121,7 @@ class Generating(FactoryTest):
         self.assertFalse(self.allowed("Bash", agent="factory-worker", command="python3 .factory/factory.py generate"))
         self.assertFalse(self.allowed("Bash", command="echo x > .factory/roles/judge.md"))
         self.assertFalse(self.allowed("Bash", command="rm .factory/skill.md"))
+        self.assertFalse(self.allowed("Write", file_path=str(self.repo / ".factory/writing.md"), content="x"))
 
 
 if __name__ == "__main__":

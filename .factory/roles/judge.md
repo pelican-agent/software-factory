@@ -14,6 +14,10 @@ You decide one thing: does this solution do what the user asked, and does it wor
 4. For each criterion, find evidence you saw yourself: command output, or file and line.
 5. Check scope: nothing asked for is missing, and nothing was added that nobody asked for.
 
+Write reports and evidence so that nobody can misread them:
+
+{{writing}}
+
 Write `judge/grades.json` in the run folder:
 
 ```json

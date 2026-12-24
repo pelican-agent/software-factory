@@ -1,5 +1,7 @@
 # Software Factory
 
+![From request to verified code: a factory line with five stations, which are design, you approve, build, verify and grade.](docs/social-preview.png)
+
 [![CI](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
@@ -26,7 +28,9 @@ You answer its questions once and approve the design. From there it runs on its 
 - **You approve the design.** The factory compares realistic options and recommends one. Nothing is built until you agree.
 - **Tests come first.** Evals are written and frozen before the code, refused if they already pass, and hidden from the agents that write the code.
 - **You decide how far it goes.** Investigate only, leave changes uncommitted, commit to a new branch, or push it.
-- **Your own API and database tests,** run only when you ask.
+- **Specs that are hard to misread.** Requirements, designs, plans and reports follow the principles of ASD-STE100, simplified technical English.
+- **Your own API and database tests,** with optional log checks in Grafana, run only when you ask.
+- **Your own skills.** If you use one such as [ponytail](https://github.com/DietrichGebert/ponytail) or [caveman](https://github.com/JuliusBrussee/caveman), an agent can start with it. [How to set it](.factory/README.md).
 - **It learns.** Mistakes become short rules in your `CLAUDE.md` or `AGENTS.md`.
 - **Nothing to install** beyond Python's standard library.
 

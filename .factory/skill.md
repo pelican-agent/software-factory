@@ -89,6 +89,10 @@ Write `requirements.md` in the run folder it prints:
 ## Assumptions
 ```
 
+Every agent works from this file, so write it so that nobody can misread it:
+
+{{writing}}
+
 In a read-only run, write each question the report has to answer as a criterion. After the baseline checks the run goes straight to the verifier, whose report is the result: there is no design, code or repair.
 
 Then run the baseline checks. If any fail before work starts, tell the user which and why, and let them choose: fix the setup first, or go on with `--accept-failing`.
