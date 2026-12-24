@@ -1,0 +1,3 @@
+# @rrvrs is the only maintainer. Every change needs their review, and only they merge to main.
+# The branch rules on GitHub enforce this; this file names the owner they refer to.
+* @rrvrs
