@@ -6,7 +6,7 @@ import json
 import subprocess
 import unittest
 
-from support import SESSION, FactoryTest
+from support import SESSION, FactoryTest, attached_only
 
 
 def message(number, output=0, new=0, reread=0, minutes=1, model="claude-opus-5-6"):
@@ -113,6 +113,7 @@ class NextStepComesAlong(FactoryTest):
         self.assertNotIn("T1: app", out)
         self.assertEqual(self.factory("wave"), out)
 
+    @attached_only
     def test_nothing_here_can_stop_the_user_from_writing(self):
         """An older engine doesn't know this event, and a hook that fails would swallow the message."""
         command = json.loads((self.repo / ".claude/settings.json").read_text())["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]

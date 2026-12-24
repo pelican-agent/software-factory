@@ -11,11 +11,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        factory: [attached, plugin]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: python3 --version
-      - run: tests/engine.sh
-      - run: tests/no_git.sh
+      - if: matrix.factory == 'attached'
+        run: tests/engine.sh
+      - if: matrix.factory == 'attached'
+        run: tests/no_git.sh
       - run: python3 -m unittest discover -v -s tests
+        env:
+          FACTORY_TEST_AS_PLUGIN: ${{ matrix.factory == 'plugin' && '1' || '0' }}

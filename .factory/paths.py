@@ -1,12 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
-"""Where the repo and its other worktrees are, and which paths a pattern covers."""
+"""Where the engine, the repo and its other worktrees are, and which paths a pattern covers."""
 import os
 import re
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+KIT = Path(__file__).resolve().parents[1]  # the folder the engine came in
+ROOT = KIT  # the project it works on. An attached copy is part of its project; a plugin names another one with work_on.
+
+
+def work_on(project):
+    """Set the project. Call it before importing a module that takes ROOT from here."""
+    global ROOT
+    ROOT = Path(project).resolve()
+
+
+def is_guest():
+    """Whether the engine works from outside the project, as a plugin does."""
+    return ROOT != KIT
+
+
+def project_of(folder):
+    """The project a folder belongs to: its git repo, else the nearest folder the factory was used in, else itself."""
+    folder, home = Path(os.path.realpath(folder)), Path.home().resolve()
+    parents = [parent for parent in (folder, *folder.parents) if parent != home and parent != parent.parent]
+    for mark in (".git", ".factory"):
+        found = next((parent for parent in parents if (parent / mark).exists()), None)
+        if found:
+            return found
+    return folder if folder in parents else None
+
+
+def in_kit(path):
+    """Whether a path is one of the engine's own files, when those are outside the project."""
+    path = Path(os.path.realpath(ROOT / os.path.expanduser(path)))
+    return is_guest() and (path == KIT or KIT in path.parents)
 
 
 def checkouts():
@@ -18,7 +47,8 @@ def checkouts():
             git_folder = git_folder.parent.parent
             others.append(git_folder.parent)
     others += [Path(file.read_text().strip()).parent for file in git_folder.glob("worktrees/*/gitdir")]
-    return [ROOT] + [folder.resolve() for folder in others if (folder / ".factory/factory.py").is_file()]
+    return [ROOT] + [folder.resolve() for folder in others
+                     if is_guest() or (folder / ".factory/factory.py").is_file()]
 
 
 def relative_to_root(path, working_folder):

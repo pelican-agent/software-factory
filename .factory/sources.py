@@ -16,11 +16,11 @@ Header of a role:
 import re
 from typing import NamedTuple
 
-from paths import ROOT
+from paths import KIT
 
-ROLES = ROOT / ".factory/roles"
-SKILL = ROOT / ".factory/skill.md"
-WRITING = ROOT / ".factory/writing.md"
+ROLES = KIT / ".factory/roles"
+SKILL = KIT / ".factory/skill.md"
+WRITING = KIT / ".factory/writing.md"
 TIERS = ("strongest", "session", "light")
 ACCESS = ("report", "edit", "connectors")
 
@@ -38,7 +38,7 @@ class Source(NamedTuple):
 
 def read_source(path, name, words):
     """One file with the tool's words filled in."""
-    origin, text = path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8")
+    origin, text = path.relative_to(KIT).as_posix(), path.read_text(encoding="utf-8")
     parts = text.split("---\n", 2)
     if len(parts) != 3 or parts[0]:
         raise SourceProblem(f"{origin} must start with a header between two --- lines")

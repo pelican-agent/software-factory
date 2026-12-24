@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
-"""A throwaway repo with the factory attached, and helpers that play the agents' part in a run."""
+"""A throwaway repo with the factory attached, and helpers that play the agents' part in a run.
+
+With FACTORY_TEST_AS_PLUGIN=1 nothing is attached and the same tests go through the plugin: its hook script, its
+launcher and its names for the agents. Tests are written for an attached copy; `sh` translates both ways.
+"""
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +19,22 @@ from approve_design import SMALL_DESIGN, answer, question_in
 
 KIT = Path(__file__).resolve().parents[1]
 SESSION = "session-under-test"
+AS_PLUGIN = os.environ.get("FACTORY_TEST_AS_PLUGIN") == "1"
+attached_only = unittest.skipIf(AS_PLUGIN, "about files that only an attached copy has")
+ENGINE, PLUGIN_ENGINE = "python3 .factory/factory.py", f'python3 "{KIT}/plugin/factory.py"'
+
+
+def for_plugin(value):
+    """Hook input as Claude Code sends it when the agents and the command come from the plugin."""
+    if isinstance(value, dict):
+        return {key: re.sub(r"^factory-", "factory:", item) if key == "agent_type" else for_plugin(item) for key, item in value.items()}
+    return value.replace(ENGINE, PLUGIN_ENGINE) if isinstance(value, str) else value
+
+
+def from_plugin(text):
+    for engine in (PLUGIN_ENGINE, json.dumps(PLUGIN_ENGINE)[1:-1]):
+        text = text.replace(engine, ENGINE)
+    return re.sub(r"\bfactory:(?=[a-z])", "factory-", text.replace("/factory:run", "/factory"))
 
 
 class FactoryTest(unittest.TestCase):
@@ -23,7 +44,8 @@ class FactoryTest(unittest.TestCase):
         self.temp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
         self.repo = self.temp / "repo"
-        self.env = {**os.environ, "HOME": str(self.temp / "home"), "GIT_CONFIG_GLOBAL": os.devnull}
+        self.env = {**os.environ, "HOME": str(self.temp / "home"), "GIT_CONFIG_GLOBAL": os.devnull,
+                    "CLAUDE_PLUGIN_ROOT": str(KIT), "CLAUDE_PLUGIN_DATA": str(self.temp / "plugin data")}
         (self.temp / "home").mkdir()
         if not FactoryTest.template:
             self.prepare_repo()
@@ -41,7 +63,10 @@ class FactoryTest(unittest.TestCase):
         self.git("config", "user.name", "Dev")
         self.git("add", "-A")
         self.git("commit", "-qm", "init")
-        self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
+        if AS_PLUGIN:
+            self.factory("init")
+        else:
+            self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
         self.edit_json(".factory/profile.json", checks=[{"name": "test", "run": "true", "timeout": 20}])
 
     # ------------------------------------------------------------ files and commands
@@ -57,7 +82,14 @@ class FactoryTest(unittest.TestCase):
         path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
 
     def sh(self, *args, ok=True, stdin=None, cwd=None):
+        through_plugin = AS_PLUGIN and args[:2] == ("python3", ".factory/factory.py")
+        if through_plugin and args[2] == "hook":
+            args, stdin = ("sh", str(KIT / "plugin/hook.sh"), args[3]), json.dumps(for_plugin(json.loads(stdin)))
+        elif through_plugin:
+            args = ("python3", str(KIT / "plugin/factory.py"), *args[2:])
         done = subprocess.run(args, cwd=cwd or self.repo, env=self.env, input=stdin, capture_output=True, text=True, timeout=60)
+        if through_plugin:
+            done.stdout, done.stderr = from_plugin(done.stdout), from_plugin(done.stderr)
         if ok:
             self.assertEqual(done.returncode, 0, f"{args}\n{done.stdout}{done.stderr}")
         return done

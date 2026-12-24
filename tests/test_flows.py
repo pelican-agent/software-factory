@@ -12,7 +12,7 @@ import time
 import unittest
 
 from postgres import PASSWORD, Postgres, server_programs
-from support import KIT, SESSION, FactoryTest
+from support import KIT, SESSION, FactoryTest, attached_only
 
 sys.path.insert(0, str(KIT / ".factory"))
 import flows  # noqa: E402
@@ -151,6 +151,7 @@ class Asking(FlowTest):
 
 
 class Remembering(FlowTest):
+    @attached_only
     def test_claude_md_follows_the_flow_files(self):
         before = (self.repo / "CLAUDE.md").read_text()
         self.factory("flow", "sync")
@@ -175,6 +176,7 @@ class Remembering(FlowTest):
         self.build()
         self.finish()
 
+    @attached_only
     def test_connection_details_stay_out_of_git(self):
         self.database(5432)
         self.flow()

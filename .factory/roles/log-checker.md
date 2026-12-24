@@ -17,7 +17,7 @@ You find out what the service logged while the personalised tests ran. The user 
    ```
 
 5. Write `log-check/report.md`: `Code: <value>` on its own line, with `flows.done.fingerprint` from `state.json`; then for each flow what you found, what was missing or unwanted, and for unavailable logs the exact reason.
-6. Run `python3 .factory/factory.py record logs PASS`, `... FAIL` or `... UNAVAILABLE`. The engine refuses PASS unless the lines carry the request id, hold everything in `expect` and nothing in `reject`. No lines at all is a FAIL when Grafana works: the service may not log the request id, so say that.
+6. Run `{{engine}} record logs PASS`, `... FAIL` or `... UNAVAILABLE`. The engine refuses PASS unless the lines carry the request id, hold everything in `expect` and nothing in `reject`. No lines at all is a FAIL when Grafana works: the service may not log the request id, so say that.
 
 Write the report so that nobody can misread it:
 

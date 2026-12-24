@@ -5,7 +5,7 @@ import json
 import re
 import unittest
 
-from support import KIT, FactoryTest
+from support import KIT, FactoryTest, attached_only
 
 OPUS, SONNET = "claude-opus-5-6", "claude-sonnet-5-6"
 
@@ -26,6 +26,7 @@ class Choosing(ModelsTest):
         self.assertRegex(out, r"worker +inherit +default for tier session")
         self.assertIsNone(self.setting())
 
+    @attached_only
     def test_agent_beats_tier_beats_default(self):
         out = self.factory("models", "strongest=claude-opus-5-5", "factory-judge=fable", "worker=sonnet")
         self.assertIn("billed as extra usage", out)
@@ -36,6 +37,7 @@ class Choosing(ModelsTest):
         self.assertEqual([self.in_file(name) for name in ("verifier", "judge", "worker")], ["opus", "opus", "inherit"])
         self.assertIsNone(self.setting())
 
+    @attached_only
     def test_choices_for_another_tool_are_kept(self):
         self.edit_json(".factory/profile.json", models={"codex": {"strongest": "gpt-x"}})
         self.factory("models", "worker=sonnet")
@@ -43,11 +45,13 @@ class Choosing(ModelsTest):
         self.assertEqual(self.setting(), {"codex": {"strongest": "gpt-x"}})
         self.assertEqual(self.in_file("judge"), "opus")
 
+    @attached_only
     def test_choice_survives_an_update(self):
         self.factory("models", "strongest=claude-opus-5-5")
         self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
         self.assertEqual(self.in_file("judge"), "claude-opus-5-5")
 
+    @attached_only
     def test_models_edited_in_the_files_of_1_0_0_become_settings(self):
         """The README of 1.0.0 told people to do that, so an update must not put them back on a dearer model."""
         for agent, model in (("judge", "sonnet"), ("worker", "haiku"), ("verifier", "opus"), ("memory", "nonsense")):
@@ -62,6 +66,7 @@ class Choosing(ModelsTest):
         self.assertNotIn("kept", self.factory("generate"))
         self.assertEqual(self.in_file("judge"), "opus")
 
+    @attached_only
     def test_mistakes_are_refused_and_change_nothing(self):
         for change, because in (("judge=opsu", "not a model name"), ("jugde=opus", "not for 'jugde'"), ("opus", "name=model"),
                                 ("judge=opus\nname: x", "not a model name"), ("judge=gpt-6", "not a model name")):
@@ -78,11 +83,13 @@ class Choosing(ModelsTest):
         self.factory("models")
         self.assertFalse(self.allowed("Bash", agent="factory-worker", command="python3 .factory/factory.py models judge=haiku"))
 
+    @attached_only
     def test_file_edited_by_hand_is_left_alone(self):
         self.write(".claude/agents/factory-judge.md", "mine\n")
         self.assertIn("factory-judge.md was edited by hand", self.factory("models", "judge=sonnet"))
 
 
+@attached_only
 class Skills(ModelsTest):
     """Optional: a skill the user has installed, such as ponytail for the worker."""
 

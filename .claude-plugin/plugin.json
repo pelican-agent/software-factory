@@ -1,0 +1,32 @@
+{
+  "name": "factory",
+  "displayName": "Software Factory",
+  "version": "1.2.0",
+  "description": "AI agents design, build, verify and grade each code change. You approve the design first, and an engine enforces the rules.",
+  "author": {
+    "name": "Rahul Veer Singh",
+    "url": "https://github.com/rrvrs"
+  },
+  "homepage": "https://github.com/rrvrs/software-factory",
+  "repository": "https://github.com/rrvrs/software-factory",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agents",
+    "code-review",
+    "evals",
+    "verification"
+  ],
+  "agents": [
+    "./plugin/agents/judge.md",
+    "./plugin/agents/log-checker.md",
+    "./plugin/agents/memory.md",
+    "./plugin/agents/orchestrator.md",
+    "./plugin/agents/principal-engineer.md",
+    "./plugin/agents/verifier.md",
+    "./plugin/agents/worker.md"
+  ],
+  "skills": [
+    "./plugin/skills"
+  ],
+  "hooks": "./plugin/hooks/hooks.json"
+}

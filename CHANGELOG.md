@@ -4,9 +4,17 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+
+- The factory is a Claude Code plugin: install it once and type `/factory:run` in any repo. `attach.sh` still works, and a repo's own copy goes before the plugin.
+
 ### Changed
 
 - Requirements, designs, plans and reports follow writing rules based on ASD-STE100, simplified technical English: short active sentences, one word for one thing, exact numbers. They are in `.factory/writing.md`.
+
+### Fixed
+
+- Agents can no longer change `.factory/writing.md` with a shell command during a run.
 
 ## [1.1.0] - 2026-12-24
 

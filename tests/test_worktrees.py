@@ -14,7 +14,7 @@ class WorktreeSession(FactoryTest):
     def setUp(self):
         super().setUp()
         self.git("add", "-A")
-        self.git("commit", "-qm", "attach the factory")
+        self.git("commit", "-qm", "attach the factory", "--allow-empty")  # the plugin adds nothing to the repo
         self.main = self.repo
         self.repo = self.main / ".claude/worktrees/feature"
         self.sh("git", "-C", str(self.main), "worktree", "add", "-q", "-b", "feature", str(self.repo), cwd=self.main)
@@ -55,26 +55,26 @@ class WorktreeSession(FactoryTest):
 
     def test_sessions_elsewhere_are_left_alone(self):
         self.start()
-        self.assertTrue(self.allowed("Bash", session="in main", command="git commit -m x"))
-        done = self.hook("pre", session="in main", cwd=self.main, tool_name="Bash", tool_input={"command": "git commit -m x"})
+        self.assertTrue(self.allowed("Bash", session="in-main", command="git commit -m x"))
+        done = self.hook("pre", session="in-main", cwd=self.main, tool_name="Bash", tool_input={"command": "git commit -m x"})
         self.assertEqual(done.stdout, "")
 
     def test_run_in_main_is_not_confused_with_one_in_a_worktree(self):
         self.start()
         worktree, self.repo = self.repo, self.main
         self.sh("python3", ".factory/factory.py", "hook", "pre", stdin=json.dumps({
-            "session_id": "in main", "cwd": str(self.main), "tool_name": "Bash",
+            "session_id": "in-main", "cwd": str(self.main), "tool_name": "Bash",
             "tool_input": {"command": "python3 .factory/factory.py start x"}}))
-        self.sh("python3", ".factory/factory.py", "start", "Main run", "--session", "in main")
+        self.sh("python3", ".factory/factory.py", "start", "Main run", "--session", "in-main")
         self.assertIn("Main run", (self.run_dir / "state.json").read_text())
-        done = self.hook("pre", session="in main", cwd=worktree, tool_name="Bash", tool_input={"command": "git commit -m x"})
+        done = self.hook("pre", session="in-main", cwd=worktree, tool_name="Bash", tool_input={"command": "git commit -m x"})
         self.assertIn('"deny"', done.stdout)
 
     def test_damaged_run_still_blocks_only_its_session(self):
         self.start()
         self.run_file("state.json", "{")
         self.assertFalse(self.allowed("Bash", command="ls"))
-        self.assertTrue(self.allowed("Bash", session="someone else", command="ls"))
+        self.assertTrue(self.allowed("Bash", session="someone-else", command="ls"))
 
     def test_older_engine_in_the_worktree_does_not_swallow_messages(self):
         self.write(".factory/factory.py", "import sys; print('usage: ...'); sys.exit(2)")
