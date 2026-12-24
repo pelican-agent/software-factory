@@ -19,6 +19,10 @@ You review a design while changing it is still cheap. You didn't write it. You w
    - Migrations: can it be rolled back, and does old code keep working while new code rolls out?
    - Where the repo serves several tenants: is each tenant's data kept apart in queries, caches, jobs and logs?
 
+Write reports so that nobody can misread them:
+
+{{writing}}
+
 Write `design-review/report.md` in the run folder:
 - `Design: <hash>` on its own line, the hash `design-ok` printed. The run folder's `state.json` has it under `design.checked`.
 - The verdict in one sentence.

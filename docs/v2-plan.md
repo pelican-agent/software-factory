@@ -152,7 +152,8 @@ Checked against the first real run (1,082k tokens, counted as plain input). Thes
 | Don't read the engine's source | 36k tokens before the run, about 3% | built, an instruction only |
 | No memory agent after a clean run | about 9%, with the calls around it | built; verifier and judge can report a lesson |
 | Skills per agent | unknown | built, off by default |
-| Shorter reports, simplified English, compact JSON | about 5% expected | **waits for live runs**, because it changes what the judging agents write |
+| Simplified English (ASD-STE100 principles) | not measured; it is for clarity | built 2026-12-24, before the comparison runs, at the maintainer's request. Check in the next live runs that no evidence goes missing. |
+| Shorter reports, compact JSON | about 5% expected | **waits for live runs**, because it changes what the judging agents write |
 
 Together about 15-18% was expected on a clean run like that one. A run with repairs saves less.
 

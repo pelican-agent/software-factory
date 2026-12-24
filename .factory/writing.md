@@ -1,0 +1,7 @@
+- Put one fact or one instruction in each sentence. Use at most 20 words for an instruction or a criterion, and at most 25 for any other sentence.
+- Use the active voice and name who or what acts: "The command exits with code 1", not "an error is returned".
+- Use one word for one thing, everywhere. Take the word the repo already uses.
+- Give exact numbers, names and limits. Don't write "fast", "some", "properly" or "etc.".
+- Put the condition first: "If the file is empty, print `[]`."
+- Never drop evidence, a condition, a risk or a finding to make a text shorter. Split it into more sentences.
+- Copy the user's words, quotes, code, commands and their output exactly. These rules don't apply to them.
