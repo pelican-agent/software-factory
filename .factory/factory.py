@@ -1611,7 +1611,9 @@ def cmd_status(a):
 
 GIT_READ = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe",
             "cat-file", "merge-base", "rev-list", "shortlog", "for-each-ref", "check-ignore", "diff-tree",
-            "diff-index", "name-rev", "show-ref", "whatchanged", "version", "--version", "help"}
+            "diff-index", "name-rev", "show-ref", "whatchanged", "archive", "version", "--version", "help"}
+# Tools of the desktop app that only draw its progress list and next-step box.
+APP_DISPLAY_TOOLS = {"mcp__ccd_turn__update_plan", "mcp__ccd_turn__wrap_up"}
 SHIP = re.compile(
     r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:publish|version|unpublish|deprecate)\b|\bgh\s+(?:pr|release|repo|workflow|api|issue)\b"
     r"(?!\s+(?:view|list|status|diff|checks)\b)|\b(?:docker|podman)\s+push\b|\bterraform\s+(?:apply|destroy|import)\b"
@@ -1637,7 +1639,7 @@ def git_problem(cmd):
     for m in GIT.finditer(cmd):
         sub, rest = m.group(2), m.group(3).strip()
         if sub in GIT_READ:
-            if re.search(r"(?:^|\s)(?:--output\b|-O\b)", rest):
+            if re.search(r"(?:^|\s)(?:--output\b|-O\b)", rest) or (sub == "archive" and re.search(r"(?:^|\s)-o", rest)):
                 return "git " + sub + " --output"
             continue
         if sub == "branch" and re.fullmatch(r"(?:--show-current|-a|-r|-v+|--list.*)?", rest):
@@ -1674,6 +1676,70 @@ SQL_WRITE = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|mer
                        r"(?:drop|alter|create)\s+(?:table|schema|database|index|view|role|user|function)|grant\s+\w+\s+on)\b", re.I)
 
 
+REPORT_FILE = re.compile(r">{1,2}\s*[\"']?([^\s\"';|&<>]+\.(?:md|json|jsonl|txt|csv))\b")
+HEREDOC = re.compile(r"<<(-?)\s*([\"']?)(\w+)\2")
+
+
+def without_report_text(command):
+    """The command without text it only saves with `cat > report.md <<END`, which isn't run.
+
+    Anything that could run the text keeps it: a pipe, a script file, a file used again in the same
+    command, or shell substitution inside the text.
+    """
+    kept, lines = [], command.split("\n")
+    while lines:
+        line = lines.pop(0)
+        kept.append(line)
+        start, target = HEREDOC.search(line), REPORT_FILE.search(line)
+        if not start or not target or line.count("<<") > 1 or "|" in line or not re.search(r"(?:^|[;&]\s*)cat\b[^;&]*$", line[:start.start()]):
+            continue
+        strip_tabs, quote, end = start.groups()
+        length = next((i for i, text in enumerate(lines) if (text.lstrip("\t") if strip_tabs else text) == end), None)
+        if length is None:
+            continue
+        text, after = "\n".join(lines[:length]), "\n".join(kept[:-1] + lines[length + 1:])
+        if (quote or not re.search(r"\$\(|`", text)) and Path(target.group(1)).name not in after:
+            lines = lines[length + 1:]
+    return "\n".join(kept)
+
+
+# The engine, its settings and run state, and what Claude Code loads: agents, skills and hooks.
+FACTORY_FILE = re.compile(
+    r"(?:^|/)\.factory(?:/(?:\*+|factory\.py|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh|runs(?:/(?:\*+|ACTIVE|(?:requests|guarded)(?:/.*)?)?)?)?)?$"
+    r"|(?:^|/)\.claude(?:/(?:\*+|(?:settings|agents|skills)[^/]*(?:/.*)?)?)?$"
+    r"|^(?:\$\{?\w+\}?/)?state\.json$|\.factory/runs/.*state\.json$")
+CHANGES_ALL_ARGUMENTS = {"rm", "mv", "rmdir", "unlink", "truncate", "chmod", "chown", "touch", "tee", "shred", "dd"}
+CHANGES_LAST_ARGUMENT = {"cp", "ln", "install", "rsync"}
+
+
+def written_paths(command):
+    """The paths a shell command names as something it changes, as far as its text shows."""
+    for name, value in re.findall(r"(?:^|[\s;&])(\w+)=(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)", command):
+        command = re.sub(rf"\$\{{{name}\}}|\${name}\b", lambda _: value.strip("\"'"), command)
+    command = re.sub(r"\$\((?:pwd|git rev-parse --show-toplevel)\)|`pwd`", ".", command)
+    paths = re.findall(r">{1,2}\|?\s*[\"']?([^\s\"';|&<>()]+)", command)
+    for part in re.split(r"[;\n|&(){}`]+", command):
+        try:
+            words = shlex.split(part)
+        except ValueError:  # a quote that spans a separator
+            words = part.replace("'", " ").replace('"', " ").split()
+        while words and (words[0] in ("sudo", "env", "xargs", "command", "then", "do", "else") or re.match(r"\w+=", words[0])):
+            words.pop(0)
+        if not words:
+            continue
+        program, arguments = Path(words[0]).name, [word for word in words[1:] if not word.startswith("-")]
+        if program in CHANGES_ALL_ARGUMENTS or (
+                program in ("sed", "perl", "ruby") and any(re.match(r"-\w*i|--in-place", word) for word in words[1:])):
+            paths += [word.partition("of=")[2] or word for word in arguments]
+        elif program in CHANGES_LAST_ARGUMENT:
+            paths += arguments[-1:]
+        elif program == "find" and re.search(r"-delete\b|-exec\s+rm\b", part):
+            paths += arguments[:1]
+        elif program in ("sh", "bash", "zsh", "eval"):
+            paths += written_paths(" ".join(arguments))
+    return paths
+
+
 def writes_sql(inputs):
     """Whether a connector call carries SQL that changes data, whatever the tool is called."""
     return any(isinstance(value, str) and SQL_WRITE.search(value) for value in inputs.values())
@@ -1686,6 +1752,8 @@ def judge_call(data, r):
     cwd = data.get("cwd")
     rundir = (r.rel + "/") if r else None
 
+    if tool in APP_DISPLAY_TOOLS:
+        return None
     if tool.startswith("mcp__"):
         if not mcp_reads(tool):
             return (f"{tool} may change something outside this repo. During a factory run connectors are read-only. "
@@ -1695,7 +1763,7 @@ def judge_call(data, r):
         return None
 
     if tool in ("Bash", "PowerShell"):
-        cmd = inp.get("command", "")
+        cmd = without_report_text(inp.get("command", ""))
         g = git_problem(cmd)
         if g:
             return (f"`{g}` is off during a factory run. Leave the changes in the working tree: the user takes it from "
@@ -1717,9 +1785,9 @@ def judge_call(data, r):
                 return "workers don't see or run the evals; work from the task and the acceptance criteria."
         if who == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", cmd):
             return "workers don't see the evals; work from the task and the acceptance criteria."
-        if (re.search(r"\.factory/(?:factory\.py|flows|local\.json|profile\.json|runs/ACTIVE)|state\.json|\.claude/(?:settings|agents|skills)", cmd)
-                and re.search(r"(?:^|[^<>=0-9-])>{1,2}\s*\S*(?:\.factory|\.claude|state\.json)|\btee\b|\bsed\s+-i|\b(?:rm|mv|cp|truncate|chmod)\s", cmd)):
-            return "the factory's own files can't be changed during a run."
+        protected = [path for path in written_paths(cmd) if FACTORY_FILE.search(path)]
+        if protected:
+            return f"the factory's own files can't be changed during a run: {', '.join(protected)}"
         return None
 
     if tool == "AskUserQuestion":

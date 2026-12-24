@@ -21,6 +21,8 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
+- The desktop app's progress list works during a run.
+- Agents are no longer blocked for writing a report that mentions a blocked command, for using a copy of a factory file, or for `git archive`.
 - In the desktop app, a run in a worktree session ignored `--commit` and `--push`, couldn't record your design approval, and ran without its guards. Hooks now find the run in whichever worktree it is.
 - `start` and `resume` refuse to run when the hooks aren't active, for example in a folder that isn't trusted.
 - A file changed outside every task no longer slips through a pass.
@@ -29,6 +31,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Security
 
+- The guard for the factory's own files now looks at what a command writes to. It also catches deleting the whole folder, paths held in variables, and tools such as `perl -pi`, `ln` and `dd`.
 - Agents can't read stored database credentials, run database clients directly, or change data through a connector's SQL.
 
 ## 2026-12-24
