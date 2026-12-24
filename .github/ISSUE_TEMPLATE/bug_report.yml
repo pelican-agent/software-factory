@@ -1,0 +1,43 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Found a way around a guard, or a leaked secret? Please [report it privately](https://github.com/rrvrs/software-factory/security/advisories/new) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. /factory --commit add a flag
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The error, or the last lines of `events.jsonl` in the run folder. Remove secrets and private code first.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Factory commit
+      description: The commit of software-factory you attached from
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15, Python 3.12, Claude Code 2.1.220, desktop app
+    validations:
+      required: true
