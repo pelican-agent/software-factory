@@ -131,6 +131,10 @@ class LearningOnlyWhenThereIsSomething(FactoryTest):
         self.assertIn("NEXT: run `python3 .factory/factory.py finish`", self.factory("next"))
         self.assertIn("Nothing went wrong, so there was nothing to learn from.", self.factory("finish"))
 
+    def test_stopped_run_does_not_claim_that_nothing_went_wrong(self):
+        self.build()
+        self.assertNotIn("Nothing went wrong", self.factory("abort", "--reason", "user asked"))
+
     def needs_memory(self, because):
         self.assertIn(f"launch factory-memory; there was {because}", self.factory("next"))
         self.refused("finish", because="factory-memory has not run")

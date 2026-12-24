@@ -1577,7 +1577,7 @@ def cmd_resume(a):
     print(next_step(r))
 
 
-def report(r, headline):
+def report(r, headline, passed=False):
     files = changed_files()
     ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
     before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
@@ -1610,7 +1610,7 @@ def report(r, headline):
         L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
     before = rule_lines((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     new = [rule for rule in rule_lines(read_rules()) if rule not in before]
-    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None" if memory_recorded(r) or went_wrong(r) else "None. Nothing went wrong, so there was nothing to learn from."])
+    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None. Nothing went wrong, so there was nothing to learn from." if passed and not memory_recorded(r) else "None"])
 
 
 def close(r, phase, lines):
@@ -1716,7 +1716,7 @@ def cmd_finish(a):
         raise Refused(f"factory-memory has not run for this round, and there was {', '.join(went_wrong(r))}")
     if memory_recorded(r):
         check_memory(r)
-    lines = report(r, "**Verified and judged. Ready for your review.**")
+    lines = report(r, "**Verified and judged. Ready for your review.**", passed=True)
     if r.mode in ("commit", "push"):
         lines += ["", "## Commit and push", ""] + ship(r, changed_files())
     close(r, "done", lines)
