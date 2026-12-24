@@ -26,6 +26,8 @@ It asks its questions and shows you the design to approve, then runs alone and l
 | Grade | `factory-judge` | `judge/report.md`, `judge/grades.json` |
 | Lessons | `factory-memory` | rules in `CLAUDE.md` |
 
+Before `plan-ok` runs the first eval, it checks every entry in `evals.json`. A command needs a nonblank `run` string. If you set `timeout`, use a positive, finite number of seconds. Use an integer for `expect_exit` (default `0`). A rubric needs a nonblank `question` string.
+
 A failed verdict opens a repair round, three at most. After that the run stops and reports what still fails.
 
 `factory.py` and the hooks in `.claude/settings.json` enforce the rest: agents can't commit, push, publish or write through connectors; workers edit only their task's files and can't read the evals; nothing is planned or built before you approve the design; evals, criteria and checks are frozen before coding, and evals must fail first; a PASS counts only for the exact code it was given on. Shell commands are matched by pattern, so treat this as a guardrail, not a sandbox. The engine also stops if HEAD or any branch or tag moved.

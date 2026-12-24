@@ -1278,6 +1278,25 @@ def approve_design(r, typed=False):
     return f"The user approved design {r.design_hash()}. It is recorded.\n{next_step(r)}"
 
 
+def eval_problems(e):
+    """Check the fields the command runner and rubric grader will use."""
+    kind = e.get("type", "command")
+    label = f"eval {e.get('id')}"
+    if kind not in ("command", "rubric"):
+        yield f"{label}: type must be command or rubric"
+        return
+    field = "run" if kind == "command" else "question"
+    text = e.get(field)
+    if not isinstance(text, str) or not text.strip() or "\0" in text:
+        yield f"{label}: {field} must be a nonblank string without null bytes"
+    if kind == "command":
+        timeout = e.get("timeout", 1)
+        if isinstance(timeout, bool) or not 0 < timeout <= sys.float_info.max:
+            yield f"{label}: timeout must be a positive, finite number of seconds"
+        if type(e.get("expect_exit", 0)) is not int:
+            yield f"{label}: expect_exit must be an integer"
+
+
 def cmd_plan_ok(a):
     r, errs = Run(), []
     r.check_builds()
@@ -1319,10 +1338,7 @@ def cmd_plan_ok(a):
             errs.append(f"eval id {e.get('id')!r}: use letters, digits, - and _")
         if e.get("category") not in CATEGORIES:
             errs.append(f"eval {e.get('id')}: category must be one of {', '.join(CATEGORIES)}")
-        if e.get("type", "command") not in ("command", "rubric"):
-            errs.append(f"eval {e.get('id')}: type must be command or rubric")
-        elif not e.get("run" if e.get("type", "command") == "command" else "question"):
-            errs.append(f"eval {e.get('id')}: a command eval needs `run`, a rubric eval needs `question`")
+        errs.extend(eval_problems(e))
     for c in CATEGORIES:
         if not any(e.get("category") == c and e.get("type", "command") == "command" for e in evals):
             errs.append(f"no command eval in category {c}")

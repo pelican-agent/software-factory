@@ -68,6 +68,38 @@ class FrozenRules(FactoryTest):
 
 
 class MalformedFiles(FactoryTest):
+    def prepare_evals(self):
+        self.start()
+        self.factory("checks", "--baseline")
+        self.approve()
+        self.plan()
+        evals = json.loads((self.run_dir / "evals.json").read_text())["evals"]
+        evals[0]["run"] = "touch {RUN}/started"
+        evals.append({"id": "E4", "category": "edge_case", "type": "rubric", "question": "Is it clear?"})
+        return evals
+
+    def test_invalid_eval_fields_stop_the_plan_before_any_command_runs(self):
+        evals = self.prepare_evals()
+        for field, value in (("run", ["true"]), ("run", "  "), ("run", "x\0y"),
+                             ("timeout", True), ("timeout", 0), ("timeout", -1),
+                             ("timeout", 10**400), ("timeout", float("inf")), ("timeout", float("nan")),
+                             ("expect_exit", False), ("expect_exit", "1"),
+                             ("question", {"text": "OK?"}), ("question", " ")):
+            with self.subTest(field=field, value=value):
+                changed = evals.copy()
+                index = 3 if field == "question" else 2
+                changed[index] = {**evals[index], field: value}
+                self.run_file("evals.json", {"evals": changed})
+                self.refused("plan-ok", because=field)
+                self.assertFalse((self.run_dir / "started").exists())
+
+    def test_valid_eval_options_are_applied(self):
+        evals = self.prepare_evals()
+        evals[2].update(run="exit 1", expect_exit=1, timeout=5.5)
+        self.run_file("evals.json", {"evals": evals})
+        self.refused("plan-ok", because="every eval already passes")
+        self.assertTrue((self.run_dir / "started").exists())
+
     def test_malformed_plan_and_evals_are_refused_without_a_crash(self):
         self.start()
         self.factory("checks", "--baseline")
