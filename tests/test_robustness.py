@@ -1,12 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
 """A run can't pass by changing its own rules, and damage to it stays inside it."""
+import contextlib
+import io
 import json
 import subprocess
+import sys
 import time
 import unittest
 
-from support import FactoryTest
+from support import KIT, FactoryTest
+
+sys.path.insert(0, str(KIT / ".factory"))
+from check_python import require_python  # noqa: E402
+
+
+class PythonVersion(unittest.TestCase):
+    def test_minimum_version(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+            require_python((3, 13, 9))
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("requires Python 3.14", stderr.getvalue())
+        require_python((3, 14, 0))
+        require_python((3, 15, 0))
 
 
 class FrozenRules(FactoryTest):

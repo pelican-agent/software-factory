@@ -9,6 +9,7 @@ set -eu
 src=$(cd "$(dirname "$0")/.." && pwd -P)
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
 command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
+python3 "$src/.factory/check_python.py"
 [ $# -gt 0 ] || set -- .
 if [ $# -gt 1 ]; then
   for p in "$@"; do "$0" "$p"; done

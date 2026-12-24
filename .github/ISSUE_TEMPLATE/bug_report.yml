@@ -38,6 +38,6 @@ body:
     id: environment
     attributes:
       label: Environment
-      placeholder: macOS 15, Python 3.12, Claude Code 2.1.220, desktop app
+      placeholder: macOS 15, Python 3.14, Claude Code 2.1.220, desktop app
     validations:
       required: true
