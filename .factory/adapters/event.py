@@ -33,6 +33,7 @@ class Event(NamedTuple):  # not a dataclass: importing those adds 20 ms to every
     answers: dict = {}  # after_question: question text to the user's choice
     typed: str = ""  # user_command: what followed the command's name
     busy: bool = False  # stop: agents are still working in the background
+    models: tuple = ()  # agent_stop: every model the agent ran on, as far as the tool says
     held_before: bool = False  # agent_stop: it was already sent back once
 
     @property

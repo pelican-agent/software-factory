@@ -147,7 +147,16 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 
 ## Configuration
 
-`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. To spend less, change `tier` in `.factory/roles/*.md` to `session` (your session's model) or `light`, then run `python3 .factory/factory.py generate`. Think twice before doing that for the agents that judge the work.
+`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. 
+
+The agents that design, verify and grade run on `opus`, which is always the latest Opus. Workers use your session's model, and the rest use `sonnet`. To see or change that:
+
+```bash
+python3 .factory/factory.py models
+python3 .factory/factory.py models worker=sonnet
+```
+
+The report names the model each agent really ran on, and points out when it isn't the one you chose. A weaker model for the agents that judge the work makes the checks weaker too.
 
 To keep learned rules in `AGENTS.md`, where other coding tools read them too, run `python3 .factory/factory.py rules-file AGENTS.md`. It moves them and makes `CLAUDE.md` import that file.
 

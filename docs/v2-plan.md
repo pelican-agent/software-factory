@@ -1,6 +1,6 @@
 # Version 2.0: one factory, several coding agents
 
-Status: **in progress**, steps 1 to 3 are built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
+Status: **in progress**, steps 1 to 3a are built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
 
 ## Goal
 
@@ -111,7 +111,7 @@ An action the adapter can't classify is refused for factory agents during a run.
 - **Names are kept in one place** per adapter. Codex model names change, so they are checked again in step 4.
 - **Shared blind spots:** the same model designs and judges. Fresh context helps, and frozen evals and the repo's own checks don't depend on a model at all.
 
-Claude Code already works this way today; the setting, the check and the Codex side are new.
+Settings are kept per coding tool in `profile.json`, for example `"models": {"claude": {"worker": "sonnet"}}`, and changed with `factory.py models`. Claude Code names the model in its hooks from 2.1.345 on; for older versions it is read from the agent's transcript. The Codex side comes with step 4.
 
 ## Using fewer tokens
 
@@ -208,7 +208,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | Built: existing tests pass unchanged, a test keeps tool names out, and 84,097 recorded answers match. `CLAUDE.md` is still named until step 3. |
 | 2 | **One source for roles and the skill,** Claude files generated from it | Built: all 8 files have the same instructions and settings as before, and Claude Code loads them |
 | 3 | **Rules file setting and typed approval** | Built: tests cover both layouts, moving between them, and both ways to approve. Default installs are byte for byte the same. |
-| 3a | **Model tiers** in the role files and `profile.json` | The report names the model each agent used; tests cover a missing model |
+| 3a | **Model tiers** in the role files and `profile.json` | Built: tests cover a weaker and an unknown model. Reading the model works on all 7 agents of the first real run. |
 | 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | At least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** (also: the engine's own messages still say `/factory`) | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |
 | 5 | **Installer and move from 1.x** | Updating a real 1.x project loses nothing; running it twice changes nothing |

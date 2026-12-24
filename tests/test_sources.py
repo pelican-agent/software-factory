@@ -55,7 +55,7 @@ class ClaudeFiles(unittest.TestCase):
 
     def test_agents(self):
         for role in read_roles(tool.WORDS):
-            path, text = tool.agent_file(role)
+            path, text = tool.agent_file(role, tool.MODELS[role.header["tier"]])
             fields = self.header(text)
             self.assertEqual(path, f".claude/agents/{fields['name']}.md")
             self.assertIn(fields["model"], ("opus", "sonnet", "inherit"))
@@ -63,7 +63,7 @@ class ClaudeFiles(unittest.TestCase):
             self.assertTrue("tools" in fields or "disallowedTools" in fields)
 
     def test_only_agents_that_need_connectors_get_them(self):
-        open_ended = [role.name for role in read_roles(tool.WORDS) if "\ntools: " not in tool.agent_file(role)[1]]
+        open_ended = [role.name for role in read_roles(tool.WORDS) if "\ntools: " not in tool.agent_file(role, "opus")[1]]
         self.assertEqual(open_ended, ["factory-log-checker"])
 
     def test_skill(self):
@@ -76,7 +76,8 @@ class ClaudeFiles(unittest.TestCase):
 
 class Generating(FactoryTest):
     def test_attach_installs_generated_files(self):
-        expected = dict([tool.agent_file(role) for role in read_roles(tool.WORDS)] + [tool.skill_file(read_skill(tool.WORDS))])
+        expected = dict([tool.agent_file(role, tool.MODELS[role.header["tier"]]) for role in read_roles(tool.WORDS)] +
+                        [tool.skill_file(read_skill(tool.WORDS))])
         for rel, text in expected.items():
             self.assertEqual((self.repo / rel).read_text(), text)
         self.assertIn("0 written", self.factory("generate"))

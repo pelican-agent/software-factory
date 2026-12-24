@@ -6,6 +6,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
+- Choose the model per agent or tier with `python3 .factory/factory.py models`. The report names the model each agent really ran on and points out when it isn't the chosen one.
 - Learned rules can live in `AGENTS.md`: `python3 .factory/factory.py rules-file AGENTS.md`.
 - Design approval: the factory compares options, and nothing is built until you approve the design. A principal engineer agent reviews risky ones first.
 - Modes: `--read-only`, `--commit` and `--push`. The default still leaves changes uncommitted.

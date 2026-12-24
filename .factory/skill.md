@@ -40,8 +40,9 @@ Fit the factory to this repo. Change nothing except `.factory/profile.json` and,
    - `notes`: short facts an outsider would get wrong: tool versions, services tests need, how to run the program end to end safely, places not to touch.
 3. Run each check once. Where one fails, find out whether the command, the environment or the code is at fault.
 4. If the project has an `AGENTS.md` but its learned rules are kept elsewhere, ask whether they should move there, so that other coding tools read them too: `python3 .factory/factory.py rules-file AGENTS.md`.
-5. Run `.factory/attach.sh .` so the new checks are pre-approved, then show the user the checks, their results and the notes.
-6. Ask once whether they want personalised tests: their own API flows, run against the real service and checked in the database. If not, create nothing for them. If `.factory/flows/` already has some, ask whether to add or change any.
+5. Show the user which model each agent uses: `python3 .factory/factory.py models`. The agents that design, verify and grade use the strongest model included in the usual plans. If the user wants others, `models <tier or agent>=<model>` changes them. Don't suggest a weaker model for those agents.
+6. Run `.factory/attach.sh .` so the new checks are pre-approved, then show the user the checks, their results and the notes.
+7. Ask once whether they want personalised tests: their own API flows, run against the real service and checked in the database. If not, create nothing for them. If `.factory/flows/` already has some, ask whether to add or change any.
 
 ### Personalised tests
 
@@ -105,7 +106,7 @@ Once the design is approved, work without the user. If a repair needs a differen
 
 ## 3. The loop
 
-Run `next`, do it, repeat. When launching an agent, give it the run folder path and its job in a few lines; the agents already know how to work. Don't paste file contents or add your own opinion of the solution, above all not to the verifier or the judge.
+Run `next`, do it, repeat. When launching an agent, give it the run folder path and its job in a few lines; the agents already know how to work. Don't choose a model for it; that is a setting. Don't paste file contents or add your own opinion of the solution, above all not to the verifier or the judge.
 
 - **Orchestrator:** the run folder, and whether `next` wants the design or the plan. In a repair round also the failure reason and the report paths.
 - **Workers:** one agent per task that `wave` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
@@ -124,6 +125,7 @@ Pause with `needs-input "<question>"` only when no reasonable assumption exists 
 - what was built, and whether it passed; for a stopped run, what still fails
 - assumptions you made, and anything the verifier could not check
 - rules added to `{{rules_file}}`
+- any agent the report shows on another model than chosen
 - where the changes are, as the report says: uncommitted in the working tree (`python3 .factory/factory.py diff` shows them all), or on which branch, and whether it was pushed. If a commit or push failed, say why; don't retry it yourself
 - after a read-only run: the answers, from `verifier/report.md`
 
