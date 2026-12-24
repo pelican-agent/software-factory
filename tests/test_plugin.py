@@ -34,7 +34,7 @@ class Package(unittest.TestCase):
             [hook] = group["hooks"]
             self.assertTrue(hook["command"].endswith("hook.sh\" " + argument))
             self.assertEqual(hook["timeout"], int(timeout))
-            expected = {"^factory$": "^factory:run$", "^factory-": "^factory:"}.get(matcher, matcher.replace(")$", "|Agent|Task)$", 1)
+            expected = {"^factory$": "^factory(:factory)?$", "^factory-": "^factory:"}.get(matcher, matcher.replace(")$", "|Agent|Task)$", 1)
                                                                                     if argument == "pre" else matcher)
             self.assertEqual(group.get("matcher", ""), expected)
 
@@ -68,7 +68,8 @@ class Projects(FactoryTest):
 
     def test_own_copy_of_a_project_goes_first(self):
         self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
-        self.assertIn("own copy", json.loads(self.type_command("add x"))["reason"])
+        self.assertIn("own copy", json.loads(self.hook("command", command_name="factory:factory", command_args="x").stdout)["reason"])
+        self.assertEqual(self.type_command("add x"), "")  # that is the copy's own command
         done = self.hook("pre", tool_name="Bash", tool_input={"command": "python3 .factory/factory.py start x"})
         self.assertEqual((done.returncode, done.stdout), (0, ""))
         self.assertIn("own copy", self.sh("python3", ".factory/factory.py", "status", ok=False).stderr)
@@ -104,7 +105,7 @@ class Projects(FactoryTest):
         for event in ("pre", "post", "prompt", "stop", "subagent-stop"):
             self.hook(event, tool_name="Bash", tool_input={"command": "ls"})
         self.assertFalse((self.temp / "python ran").exists())
-        self.hook("command", command_name="factory:run", command_args="x")
+        self.hook("command", command_name="factory:factory", command_args="x")
         self.assertTrue((self.temp / "python ran").exists())
 
     def test_rules_section_appears_when_there_is_something_to_learn(self):
@@ -125,7 +126,7 @@ class Projects(FactoryTest):
                                                 "steps": [{"http": "GET /", "expect": 200}]})
         self.factory("flow", "sync")
         text = (self.repo / "CLAUDE.md").read_text()
-        self.assertIn("`/factory:run flow run ping`", text)
+        self.assertIn("`/factory flow run ping`", text)
         self.assertNotIn(str(KIT), text)
 
 

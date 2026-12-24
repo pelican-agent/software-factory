@@ -1,6 +1,6 @@
 ---
 # Generated from .factory/skill.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
-name: run
+name: factory
 description: Run the software factory on a request or Jira ticket, from requirements to verified code. Can also only investigate, or commit and push the result.
 argument-hint: "[--read-only | --commit | --push] [Jira key or what to build] | setup | approve | resume | status | abort"
 disable-model-invocation: true
@@ -22,10 +22,10 @@ If the request is `setup`, do only the Setup section below. If it is `status`, r
 
 | The user typed | The run |
 |---|---|
-| `/factory:run --read-only ...` | investigates and reports; nothing in the repo may change |
-| `/factory:run ...` | leaves verified changes uncommitted |
-| `/factory:run --commit ...` | `finish` commits them to a new branch |
-| `/factory:run --push ...` | `finish` also pushes that branch |
+| `/factory --read-only ...` | investigates and reports; nothing in the repo may change |
+| `/factory ...` | leaves verified changes uncommitted |
+| `/factory --commit ...` | `finish` commits them to a new branch |
+| `/factory --push ...` | `finish` also pushes that branch |
 
 A hook records the option as the user typed it, and `start` applies it. If the user asks in plain words for a read-only run, add `--mode read-only` to `start`. You can't raise the mode: if they ask in plain words for a commit or push, tell them to type the option. The options are not part of the work, so leave them out of the requirements.
 
@@ -110,7 +110,7 @@ Then run the baseline checks. If any fail before work starts, tell the user whic
 
 `NEXT:` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides.
 
-When it says so, run `design`, show the user that page in full, and ask the way it says, with exactly its question and options. The user may click or type `/factory:run approve`; a hook records either. You can't approve for them.
+When it says so, run `design`, show the user that page in full, and ask the way it says, with exactly its question and options. The user may click or type `/factory approve`; a hook records either. You can't approve for them.
 
 - **Approve:** do what the note beside the answer says.
 - **Change it, or an answer in their own words:** launch the orchestrator with what they said, word for word. If they didn't say what to change, ask.

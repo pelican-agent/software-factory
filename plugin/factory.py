@@ -7,6 +7,7 @@ An attached copy of the factory works on the project it sits in. The plugin sits
 project, so this finds the project first: for a command from the current folder, for a hook from its session.
 """
 import io
+import json
 import os
 import re
 import sys
@@ -25,7 +26,7 @@ from adapters import tool  # noqa: E402
 tool.WORDS.update(tool.plugin_words(KIT))
 import guard  # noqa: E402
 
-OWN_COPY = "this project has its own copy of the factory, which goes before the plugin. Type `/factory` instead of `/factory:run`."
+OWN_COPY = "this project has its own copy of the factory, which goes before the plugin. Type `/factory`, without a prefix."
 
 
 def session_note(session):
@@ -67,7 +68,7 @@ def main():
     if project and (project / ".factory/factory.py").is_file():
         if not event:
             sys.exit("factory: " + OWN_COPY)
-        if event.kind == "user_command":
+        if event.kind == "user_command" and ":" in json.loads(text)["command_name"]:  # the plugin's own command
             print(tool.hold("[factory] " + OWN_COPY))
         return
     if not project:

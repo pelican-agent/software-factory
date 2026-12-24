@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/log-checker.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: log-checker
-description: Software factory only. Looks up the log lines of the personalised tests in Grafana and compares them with what the user expects. Launched by the /factory:run skill only when the user asked for logs.
+description: Software factory only. Looks up the log lines of the personalised tests in Grafana and compares them with what the user expects. Launched by the /factory skill only when the user asked for logs.
 disallowedTools: Edit, NotebookEdit, Agent
 model: sonnet
 color: cyan

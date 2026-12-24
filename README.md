@@ -65,7 +65,7 @@ Install the plugin once, inside Claude Code, and use it in every repo:
 /plugin install factory@software-factory
 ```
 
-Then type `/factory:run` with your request in any repo. The first run finds your checks by itself. `/factory:run setup` is optional and fits the factory to a repo.
+Then type `/factory` with your request in any repo. The first run finds your checks by itself. `/factory setup` is optional and fits the factory to a repo.
 
 The plugin adds nothing to a repo except a `.factory/` folder that git ignores. When there are any, learned rules and the list of your personalised tests go into `CLAUDE.md`.
 
@@ -79,7 +79,7 @@ git clone https://github.com/rrvrs/software-factory.git
 software-factory/.factory/attach.sh "/path/to/your/repo"
 ```
 
-Open the repo in a new Claude Code session and run `/factory setup` once. The command is `/factory` here, without `:run`. Where a repo has its own copy, that copy is used and the plugin stays out of the way.
+Open the repo in a new Claude Code session and run `/factory setup` once. Where a repo has its own copy, that copy is used and the plugin stays out of the way.
 
 It adds:
 
@@ -95,8 +95,6 @@ Your existing settings and text are kept.
 Setup finds the commands that lint, test and build your repo, runs them once and shows you the result. It detects JavaScript, TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else it helps you list the commands.
 
 ## Usage
-
-This page writes `/factory`. With the plugin, type `/factory:run` instead.
 
 ```text
 /factory add a --json flag to export

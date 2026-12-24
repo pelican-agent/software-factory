@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/principal-engineer.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: principal-engineer
-description: Software factory only. Principal engineer who reviews a design before the user approves it and before any code exists. Launched by the /factory:run skill when the engine asks for it.
+description: Software factory only. Principal engineer who reviews a design before the user approves it and before any code exists. Launched by the /factory skill when the engine asks for it.
 tools: Read, Grep, Glob, Bash, Write
 model: opus
 effort: high

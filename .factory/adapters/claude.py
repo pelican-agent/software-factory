@@ -26,8 +26,11 @@ PLUGIN_MODELS = ("opus", "sonnet", "haiku", "fable")  # what a launch can ask fo
 
 
 def plugin_words(kit=PLUGIN_FOLDER):
-    """The words for agents, command and messages that come from the plugin in the folder `kit`."""
-    return {**WORDS, "command": f"/{PLUGIN}:run", "engine": f'python3 "{kit}/plugin/factory.py"', "reference": f"{kit}/.factory/README.md",
+    """The words for agents and messages that come from the plugin in the folder `kit`.
+
+    Its command is `/factory:factory`, and Claude Code takes plain `/factory` for it unless the project has its own.
+    """
+    return {**WORDS, "engine": f'python3 "{kit}/plugin/factory.py"', "reference": f"{kit}/.factory/README.md",
             "agent": f"{PLUGIN}:",
             "approve_checks": "The checks need no approval of their own, because the engine runs them.",
             "rules_file": f"the project's rules file (`rules_file` in `.factory/profile.json`, else `{RULES_FILES[0]}`)"}
@@ -190,11 +193,10 @@ def model_edited_in(text):
 
 
 def skill_file(skill, plugin=False):
-    name = "run" if plugin else skill.name
-    lines = [f"name: {name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
+    lines = [f"name: {skill.name}", f"description: {skill.header['description']}", f"argument-hint: {skill.header['options']}",
              "disable-model-invocation: true"]
     if plugin:
-        return f"plugin/skills/{name}/SKILL.md", with_header(skill, lines, "generate --plugin")
+        return f"plugin/skills/{skill.name}/SKILL.md", with_header(skill, lines, "generate --plugin")
     return f"{FOLDER}/skills/{skill.name}/SKILL.md", with_header(skill, lines)
 
 

@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/judge.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: judge
-description: Software factory only. Grades the final solution against the frozen evals and the original ask. Launched by the /factory:run skill after the verifier passes.
+description: Software factory only. Grades the final solution against the frozen evals and the original ask. Launched by the /factory skill after the verifier passes.
 tools: Read, Grep, Glob, Bash, Write
 model: opus
 effort: high

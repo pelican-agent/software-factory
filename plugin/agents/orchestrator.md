@@ -1,7 +1,7 @@
 ---
 # Generated from .factory/roles/orchestrator.md. Edit that file and run `python3 .factory/factory.py generate --plugin`.
 name: orchestrator
-description: Software factory only. Designs the solution, and after the user approves it, breaks it into tasks and writes the eval suite before any code exists. Launched by the /factory:run skill.
+description: Software factory only. Designs the solution, and after the user approves it, breaks it into tasks and writes the eval suite before any code exists. Launched by the /factory skill.
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: high
