@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import unittest
+import unittest.mock
 
 from support import KIT, FactoryTest
 
@@ -13,22 +14,21 @@ import guard  # noqa: E402
 from adapters import claude, tool  # noqa: E402
 from adapters.event import ACTIONS, KINDS, Event  # noqa: E402
 
-# CLAUDE.md is still named: it becomes a setting in step 3 of docs/v2-plan.md.
-TOOL_WORDS = re.compile(r"Claude Code|\.claude\b|AskUserQuestion|mcp__|PowerShell|NotebookEdit|hookSpecific|permissionDecision"
+TOOL_WORDS = re.compile(r"Claude Code|CLAUDE|\.claude\b|AskUserQuestion|mcp__|PowerShell|NotebookEdit|hookSpecific|permissionDecision"
                         r"|PreToolUse|PostToolUse|UserPrompt|SubagentStop|tool_input|agent_type|session_id"
                         r"|[\"'](?:Bash|Read|Grep|Glob|Edit|Write)[\"']")
 
 
 class Boundary(unittest.TestCase):
     def test_no_tool_names_outside_the_adapters(self):
-        for name in ("factory.py", "guard.py", "paths.py", "flows.py", "sources.py"):
+        for name in ("factory.py", "guard.py", "paths.py", "flows.py", "sources.py", "rules.py"):
             lines = (KIT / ".factory" / name).read_text().splitlines()
             found = [f"{name}:{number}: {line.strip()}" for number, line in enumerate(lines, 1) if TOOL_WORDS.search(line)]
             self.assertEqual(found, [])
 
     def test_adapter_is_complete(self):
         for part in ("NAME", "FOLDER", "OWN_FILES", "ASK_WITH", "read_event", "refuse_call", "add_note", "hold", "WORDS",
-                     "agent_file", "skill_file"):
+                     "agent_file", "skill_file", "RULES_FILES", "rules_file_in_use", "load_rules_from"):
             self.assertTrue(hasattr(tool, part), part)
 
 
@@ -63,6 +63,14 @@ class ClaudeEvents(unittest.TestCase):
         event = self.read("post")
         self.assertEqual((event.session, event.answers, event.typed, event.busy), (None, {}, "", False))
         self.assertEqual(self.read("post", tool_response="an error").answers, {})
+
+
+class ToolWithoutButtons(unittest.TestCase):
+    def test_decisions_are_asked_for_in_words(self):
+        import factory
+        with unittest.mock.patch.object(factory.tool, "ASK_WITH", None):
+            step = factory.ask_user("Approve?", "`Approve`", "approve the design", "approve")
+        self.assertEqual(step, 'run `needs-input "approve the design by typing /factory approve"` and ask for that')
 
 
 class Guard(unittest.TestCase):

@@ -26,6 +26,8 @@ import guard
 from adapters import tool
 from flows import FlowProblem, stop_group
 from paths import ROOT, checkouts, overlap, owns
+from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
+                   split_at, split_rules)
 from sources import SourceProblem, read_roles, read_skill
 
 FDIR = ROOT / ".factory"
@@ -34,13 +36,8 @@ ACTIVE = RUNS / "ACTIVE"
 REQUESTS = RUNS / "requests"  # what the user typed after /factory, per session; written by a hook only
 GUARDED = RUNS / "guarded"  # sessions whose hooks saw them start or resume a run; written by a hook only
 PROFILE = FDIR / "profile.json"
-CLAUDE_MD = ROOT / "CLAUDE.md"
-RULES_START = "<!-- factory:rules:start -->"
-RULES_END = "<!-- factory:rules:end -->"
 FLOWS = FDIR / "flows"
 LOCAL = FDIR / "local.json"  # hosts and users on this machine; ignored by git
-FLOWS_START = "<!-- factory:flows:start -->"
-FLOWS_END = "<!-- factory:flows:end -->"
 # How far a run may go, from least to most.
 MODES = ("read-only", "local", "commit", "push")
 MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes stay uncommitted",
@@ -59,8 +56,6 @@ REVIEW_TRIGGERS = {
     "close_or_irreversible": "options are close, or hard to reverse later",
     "user_requested": "the user asked for it",
 }
-# Factory bookkeeping, never part of the code being verified.
-EXCLUDE = (".factory", tool.FOLDER, "CLAUDE.md")
 SNAPSHOT = FDIR / "snapshot.git"
 # Used only when the folder has no git; its own .gitignore files count too.
 SNAPSHOT_IGNORE = [".DS_Store", ".env", ".env.*", "!.env.example", "*.pem", "*.key", "*.log", "*.rdb", "*.sqlite",
@@ -152,14 +147,32 @@ def take_snapshot():
     if not SNAPSHOT.exists():
         subprocess.run(["git", "init", "-q", "--bare", str(SNAPSHOT)], check=True, capture_output=True)
     (SNAPSHOT / "info").mkdir(exist_ok=True)
-    (SNAPSHOT / "info" / "exclude").write_text("\n".join(["/" + e for e in EXCLUDE] + SNAPSHOT_IGNORE) + "\n")
+    (SNAPSHOT / "info" / "exclude").write_text("\n".join(["/" + name for name in bookkeeping()] + SNAPSHOT_IGNORE) + "\n")
     git("add", "-A", ".")
     git("-c", "user.name=factory", "-c", "user.email=factory@localhost", "-c", "commit.gpgsign=false",
         "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "baseline")
 
 
-def excluded(rel):
-    return any(rel == e or rel.startswith(e + "/") for e in EXCLUDE)
+def rules_file():
+    """The name of the file that holds the learned rules, a setting of the project."""
+    name = (load(PROFILE) or {}).get("rules_file", tool.RULES_FILES[0])
+    if name not in tool.RULES_FILES:
+        raise Refused(f"`rules_file` in .factory/profile.json must be {' or '.join(tool.RULES_FILES)}")
+    return name
+
+
+def read_rules():
+    path = ROOT / rules_file()
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def bookkeeping():
+    """The factory's own files, never part of the code being verified."""
+    return {".factory", tool.FOLDER, tool.RULES_FILES[0], rules_file()}
+
+
+def excluded(rel, names):
+    return any(rel == name or rel.startswith(name + "/") for name in names)
 
 
 def refs_state():
@@ -178,8 +191,8 @@ def refs_state():
 def changed_files():
     out = set(git("diff", "HEAD", "--name-only", "-z", "--no-renames").decode().split("\0"))
     out |= set(git("ls-files", "-o", "--exclude-standard", "-z").decode().split("\0"))
-    skip = (load(PROFILE) or {}).get("ignore", [])
-    return sorted(f for f in out if f and not excluded(f) and not owns(skip, f))
+    skip, own = (load(PROFILE) or {}).get("ignore", []), bookkeeping()
+    return sorted(f for f in out if f and not excluded(f, own) and not owns(skip, f))
 
 
 def file_state(rel):
@@ -260,6 +273,10 @@ class Run:
             if p.exists():
                 h.update(str(p.relative_to(self.dir)).encode() + b"\0" + p.read_bytes())
         return h.hexdigest()
+
+    @property
+    def rules_file(self):
+        return self.s.get("rules_file", tool.RULES_FILES[0])
 
     @property
     def mode(self):
@@ -414,13 +431,56 @@ def children(d):
     return sorted(x for x in d.iterdir() if x.is_dir() and not x.name.startswith(".") and x.name not in SKIP_DIRS)
 
 
+def tool_files():
+    """The agents and the factory command as the coding tool wants them: path to text."""
+    words = {**tool.WORDS, "rules_file": rules_file()}
+    return dict([tool.agent_file(role) for role in read_roles(words)] + [tool.skill_file(read_skill(words))])
+
+
+def cmd_rules_file(a):
+    """Make sure the rules file has the factory's section, after moving it to another file if asked."""
+    if active_id():
+        raise Refused(f"run {active_id()} is active; its rules file can't change during it")
+    current, wanted = rules_file(), a.name or rules_file()
+    if wanted not in tool.RULES_FILES:
+        raise Refused(f"the rules file can be {' or '.join(tool.RULES_FILES)}")
+    old_path, path = ROOT / current, ROOT / wanted
+    generated, learned = tool_files(), learned_lines(read_rules())
+    text = path.read_text(encoding="utf-8") if path.exists() else f"# {wanted}\n"
+    if not split_rules(text) and (RULES_START in text or RULES_END in text):
+        raise Refused(f"{wanted} must hold {RULES_START} and {RULES_END} once each, in that order, or not at all")
+    docs = (load(PROFILE) or {}).get("conventions", [])
+    if docs and not path.exists() and docs[0] != wanted:
+        text += f"\nRead {docs[0]} before changing code.\n"
+    path.write_text(add_rules(text, learned), encoding="utf-8")
+    if wanted != current:
+        if old_path.exists() and not old_path.samefile(path):
+            old_path.write_text(remove_factory_parts(old_path.read_text(encoding="utf-8")), encoding="utf-8")
+        save(PROFILE, {**(load(PROFILE) or {}), "rules_file": wanted})
+        sync_flow_section()
+        replace_generated(generated)
+        print(f"learned rules are now in {wanted}")
+    linked = tool.load_rules_from(ROOT, wanted)
+    if linked:
+        print(linked)
+
+
+def replace_generated(before):
+    """Write the tool's files again after a setting changed, except those the user has edited."""
+    for rel, text in tool_files().items():
+        path = ROOT / rel
+        if not path.exists() or path.read_text(encoding="utf-8") == before[rel]:
+            write_atomic(path, text)
+        elif path.read_text(encoding="utf-8") != text:
+            print(f"{rel} was edited by hand and still names the old rules file; change it there")
+
+
 def cmd_generate(a):
     """Write the agents and the factory command as files the coding tool loads."""
     if active_id():
         raise Refused(f"run {active_id()} is active; its agents can't change during it")
-    files = [tool.agent_file(role) for role in read_roles(tool.WORDS)] + [tool.skill_file(read_skill(tool.WORDS))]
-    written, kept = [], []
-    for rel, text in files:
+    files, written, kept = tool_files(), [], []
+    for rel, text in files.items():
         path = ROOT / rel
         if path.exists() and path.read_text(encoding="utf-8") == text:
             continue
@@ -448,8 +508,10 @@ def cmd_init(a):
         targets = re.findall(r"^(lint|check|test|build)\s*:", (ROOT / "Makefile").read_text(errors="replace"), re.M)
         checks += [{"name": t, "run": f"make {t}", "timeout": 1200} for t in dict.fromkeys(targets)]
     docs = [d for d in ("CONTRIBUTING.md", "ARCHITECTURE.md", "AGENTS.md", "README.md", "docs") if (ROOT / d).exists()]
+    in_use = tool.rules_file_in_use(ROOT)
     save(PROFILE, {"languages": sorted(set(langs)), "checks": checks, "conventions": docs, "ignore": [],
-                   "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": []})
+                   "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": [],
+                   **({"rules_file": in_use} if in_use != tool.RULES_FILES[0] else {})})
     print(f"detected {', '.join(sorted(set(langs))) or 'no language'}; "
           f"checks: {', '.join(c['run'] for c in checks) or 'NONE, `/factory setup` will help you add them'}")
 
@@ -686,7 +748,7 @@ def log_report(r):
 
 
 def flow_section():
-    """The part of CLAUDE.md that remembers the flows. It names databases by label only, since the file is shared."""
+    """The part of the rules file that remembers the flows. It names databases by label only, since the file is shared."""
     lines = []
     for name, flow in flows.load_flows(FLOWS).items():
         databases = sorted({step["db"] for step in flow["steps"] if "db" in step})
@@ -700,19 +762,18 @@ def flow_section():
 
 
 def sync_flow_section():
-    """Make CLAUDE.md match the flow files. Returns whether it changed."""
-    old = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else ""
-    if (old.count(FLOWS_START), old.count(FLOWS_END)) not in ((0, 0), (1, 1)) or old.find(FLOWS_START) > old.find(FLOWS_END):
-        raise Refused(f"CLAUDE.md must hold {FLOWS_START} and {FLOWS_END} once each, in that order, or not at all")
-    section = flow_section()
-    if FLOWS_START in old:
-        before, _, rest = old.partition(FLOWS_START)
-        after = rest.partition(FLOWS_END)[2]
+    """Make the rules file match the flow files. Returns whether it changed."""
+    old, section = read_rules(), flow_section()
+    parts = split_at(old, FLOWS_START, FLOWS_END)
+    if not parts and (FLOWS_START in old or FLOWS_END in old):
+        raise Refused(f"{rules_file()} must hold {FLOWS_START} and {FLOWS_END} once each, in that order, or not at all")
+    if parts:
+        before, _, after = parts
         new = before + section + after if section else before.rstrip() + "\n" + after.lstrip("\n")
     else:
         new = old.rstrip() + "\n\n" + section + "\n" if section else old
     if new != old:
-        CLAUDE_MD.write_text(new, encoding="utf-8")
+        (ROOT / rules_file()).write_text(new, encoding="utf-8")
     return new != old
 
 
@@ -730,7 +791,7 @@ def cmd_flow(a):
     if a.action == "sync":
         flows.load_databases(LOCAL)
         changed = sync_flow_section()
-        print(f"{len(known)} flows are valid; CLAUDE.md " + ("updated" if changed else "already up to date"))
+        print(f"{len(known)} flows are valid; {rules_file()} " + ("updated" if changed else "already up to date"))
     elif a.action == "list":
         for name, flow in known.items():
             print(f"{name}: {flow['description']}")
@@ -802,7 +863,7 @@ def cmd_start(a):
         try:
             sync_flow_section()
         except FlowProblem as e:  # a broken flow nobody asked for must not stop the work
-            print(f"note: CLAUDE.md was not updated. {e}")
+            print(f"note: {rules_file()} was not updated. {e}")
     if not has_git():
         take_snapshot()
     base = refs_state()
@@ -819,15 +880,16 @@ def cmd_start(a):
     d = RUNS / rid
     for sub in ("design-review", "evals", "verifier", "log-check", "judge", "memory", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
-    (d / "CLAUDE.md.before").write_text(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
+    (d / "rules-before.md").write_text(read_rules(), encoding="utf-8")
     save(d / "state.json", {
-        "id": rid, "title": a.title, "mode": mode, "remote": remote, "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
+        "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(),
+        "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
         "logs": {"names": log_names, "record": None, "skipped": False} if log_names else None,
-        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "approved": None},
+        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "shown": None, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
     write_atomic(d / "session", a.session or "")
     write_atomic(ACTIVE, rid)
@@ -986,6 +1048,8 @@ def design_page(r):
         report = (r.dir / "design-review" / "report.md").read_text(encoding="utf-8")
         lines += ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
                   re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
+    lines += ["", "## Your decision", "", f"To approve this version, choose Approve when asked, or type `{tool.WORDS['command']} approve`. "
+              "To change it, say what should be different."]
     return "\n".join(lines) + "\n"
 
 
@@ -1012,6 +1076,8 @@ def cmd_design(a):
         raise Refused("there is no checked design yet. Run `factory.py next`.")
     page = design_page(r)
     write_atomic(r.dir / "design.md", page)
+    r.s["design"]["shown"] = r.design_hash()
+    r.save()
     print(page)
     print(f"Also in {r.rel}/design.md")
 
@@ -1034,12 +1100,21 @@ def record_design_review(r, verdict):
     print(f"design review: {verdict} recorded for design {design}")
 
 
-def approve_design(r):
-    """Called by hooks only, on the user's own answer. Returns what to tell the main session."""
+def approve_design(r, typed=False):
+    """Called by hooks only, on the user's own answer. Returns what to tell the main session.
+
+    A click answers a question that names the version. Typed words don't, so they count only for the
+    version that was shown last.
+    """
+    if r.design_approved():
+        return "This design is already approved. Run `factory.py next`."
     if not r.design_checked():
         return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
     if r.design_review_due():
         return "The principal engineer has not reviewed this design yet, so it can't be approved. Run `factory.py next`."
+    if typed and r.s["design"].get("shown") != r.design_hash():
+        return ("NOT approved: this version of the design has not been shown to the user yet. Run `factory.py design`, show them "
+                "that page and ask again.")
     r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
     r.save()
     r.log("design_approved", design=r.design_hash())
@@ -1066,7 +1141,7 @@ def cmd_plan_ok(a):
             errs.append(f"task {t.get('id')}: missing {', '.join(miss)}")
             continue
         for g in t["files"]:
-            if g.startswith("/") or ".." in g.split("/") or excluded(g.rstrip("/*")) or g in ("*", "**", "**/*"):
+            if g.startswith("/") or ".." in g.split("/") or excluded(g.rstrip("/*"), bookkeeping()) or g in ("*", "**", "**/*"):
                 errs.append(f"task {t['id']}: files entry {g!r} must be a specific path inside the repo, not factory files")
         for dep in t.get("depends_on", []):
             if dep not in ids:
@@ -1273,24 +1348,14 @@ def judge_gate(r, fp):
         raise Refused("PASS refused:\n  - " + "\n  - ".join(bad))
 
 
-def split_rules(text):
-    if text.count(RULES_START) != 1 or text.count(RULES_END) != 1:
-        return None
-    a, rest = text.split(RULES_START)
-    if RULES_END not in rest:
-        return None
-    mid, b = rest.split(RULES_END)
-    return a, mid, b
-
-
 def check_memory(r):
-    cur = split_rules(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
+    cur = split_rules(read_rules())
     if not cur:
-        raise Refused(f"CLAUDE.md must hold {RULES_START} and {RULES_END} exactly once, in that order")
-    old = split_rules((r.dir / "CLAUDE.md.before").read_text())
+        raise Refused(f"{r.rules_file} must hold {RULES_START} and {RULES_END} exactly once, in that order")
+    old = split_rules((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     if old and (old[0], old[2]) != (cur[0], cur[2]):
         raise Refused("only the text between the factory rules markers may change; restore the rest")
-    rules = [x for x in cur[1].splitlines() if x.strip().startswith("- ")]
+    rules = rule_lines(read_rules())
     if len(rules) > 40:
         raise Refused(f"{len(rules)} learned rules; merge or drop until there are 40 or fewer")
     if not (r.dir / "memory" / "report.md").exists():
@@ -1367,10 +1432,9 @@ def report(r, headline):
             L.append(f"| {e['id']} (rubric) | {e['category']} | - | {mark(g.get(e['id'], {}).get('pass'))} |")
     if r.s["amendments"]:
         L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
-    old = split_rules((r.dir / "CLAUDE.md.before").read_text())
-    cur = split_rules(CLAUDE_MD.read_text()) if CLAUDE_MD.exists() else None
-    new = [x for x in (cur[1] if cur else "").splitlines() if x.startswith("- ") and x not in (old[1] if old else "")]
-    return L + ["", "## Rules added to CLAUDE.md", ""] + (new or ["None"])
+    before = rule_lines((r.dir / "rules-before.md").read_text(encoding="utf-8"))
+    new = [rule for rule in rule_lines(read_rules()) if rule not in before]
+    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None"])
 
 
 def close(r, phase, lines):
@@ -1437,8 +1501,8 @@ def ship(r, files):
     if altered:
         return lines + ["", "**Not pushed.** A commit hook changed the code after it was verified: " + ", ".join(altered) +
                         ". Review that before you push."]
-    if git("status", "--porcelain", "--", "CLAUDE.md"):
-        lines += ["`CLAUDE.md` has uncommitted changes, such as learned rules. They are left for you."]
+    if git("status", "--porcelain", "--", r.rules_file):
+        lines += [f"`{r.rules_file}` has uncommitted changes, such as learned rules. They are left for you."]
     if r.mode == "commit":
         return lines + [f"Not pushed. To push: `git push -u <remote> {branch}`"]
     remote = r.s["remote"]
@@ -1496,11 +1560,20 @@ def cmd_abort(a):
         raise Refused(f"{e}\nIf the run's own files are damaged, close it with `abort --force --reason ...`.")
 
 
+def ask_user(question, options, purpose, typed):
+    """How to get a decision that a hook records: by clicking where the coding tool has that, and by typing."""
+    by_typing = f"run `needs-input \"{purpose} by typing {tool.WORDS['command']} {typed}\"` and ask for that"
+    if not tool.ASK_WITH:
+        return by_typing
+    return (f"ask with {tool.ASK_WITH}, using exactly the question \"{question}\" and the options {options}. "
+            f"If you can't ask that way, {by_typing}")
+
+
 def log_step(r):
     if r.logs_due() == "check":
         return "launch factory-log-checker, because the user asked for the logs"
-    return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then ask with {tool.ASK_WITH}, using "
-            f"exactly the question \"{logs_question(r)}\" and the options `Go on without logs`, `Try again` and `Stop`")
+    return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then "
+            + ask_user(logs_question(r), "`Go on without logs`, `Try again` and `Stop`", "go on without the logs", "skip-logs"))
 
 
 def design_step(r):
@@ -1516,9 +1589,8 @@ def design_step(r):
     review = r.design_review()
     if review and review["verdict"] == "FAIL" and not state["sent_back"]:
         return (f"launch factory-orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
-    return ("run `python3 .factory/factory.py design`, show the user that page, then ask with "
-            f"{tool.ASK_WITH}, using exactly the question \"{approval_question(r)}\" and the options "
-            "`Approve`, `Change it`, `Principal engineer review` and `Stop`")
+    return "run `python3 .factory/factory.py design`, show the user that page, then " + ask_user(
+        approval_question(r), "`Approve`, `Change it`, `Principal engineer review` and `Stop`", "approve the design", "approve")
 
 
 def next_step(r):
@@ -1617,11 +1689,15 @@ def on_user_answer(event, r):
 
 def on_user_command(event, r):
     """Act on what the user typed after /factory. Adapters send this only for commands a person enters."""
-    if event.typed == "approve":
-        return approve_design(r) if r else "There is no active factory run to approve."
-    if event.typed == "skip-logs":
+    words = event.typed.lower().split()
+    if len(words) > 1 and words[0] in ("approve", "skip-logs"):
+        return (f"Nothing was recorded: `{words[0]}` counts only on its own. If the user wants changes, act on their words. "
+                f"Otherwise ask them to type `{tool.WORDS['command']} {words[0]}`.")
+    if words == ["approve"]:
+        return approve_design(r, typed=True) if r else "There is no active factory run to approve."
+    if words == ["skip-logs"]:
         return skip_logs(r) if r else "There is no active factory run."
-    if not event.typed or event.typed.split()[0] in COMMANDS:
+    if not words or words[0] in COMMANDS:
         return None
     request = parse_request(event.typed)
     save(request_file(event.session), {**request, "at": now()})
@@ -1741,6 +1817,8 @@ def main():
     add("init", cmd_init, "detect languages and checks", (["--force"], {"action": "store_true"}))
     add("generate", cmd_generate, f"write the agents and the command for {tool.NAME} from their sources",
         (["--keep"], {"action": "store_true", "help": "leave files alone that exist and differ"}))
+    add("rules-file", cmd_rules_file, "prepare the file for learned rules, or move them to another one",
+        (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),

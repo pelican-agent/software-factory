@@ -26,7 +26,7 @@ VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", 
 STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
           "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
           "run-flows": "factory-verifier", "record logs": "factory-log-checker", "record judge": "factory-judge", "record memory": "factory-memory"}
-CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init", "generate"}
+CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init", "generate", "rules-file"}
 # Agents that write nothing but their own report.
 REPORT_FOLDERS = {"factory-log-checker": "log-check/", "factory-principal-engineer": "design-review/",
                   "factory-verifier": "verifier/", "factory-judge": "judge/"}
@@ -94,7 +94,7 @@ def without_report_text(command):
 
 # The engine, its settings and run state. The coding tool's own files are in its adapter.
 FACTORY_FILE = re.compile(
-    r"(?:^|/)\.factory(?:/(?:\*+|(?:factory|guard|paths|sources)\.py|skill\.md|(?:adapters|roles)(?:/.*)?|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh"
+    r"(?:^|/)\.factory(?:/(?:\*+|(?:factory|guard|paths|rules|sources)\.py|skill\.md|(?:adapters|roles)(?:/.*)?|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh"
     r"|runs(?:/(?:\*+|ACTIVE|(?:requests|guarded)(?:/.*)?)?)?)?)?$"
     r"|^(?:\$\{?\w+\}?/)?state\.json$|\.factory/runs/.*state\.json$")
 WORKER_MAY_READ = re.compile(
@@ -209,7 +209,7 @@ def edit_problem(event, path, run):
         return (f"{rel} is not owned by a task in this wave (owned: {', '.join(globs) or 'nothing'}). If the task "
                 "can't be done without it, stop and report BLOCKED with the file and the reason.")
     if actor == "factory-memory":
-        allowed = rel == "CLAUDE.md" or (in_run or "").startswith("memory/")
+        allowed = rel == run.rules_file or (in_run or "").startswith("memory/")
     elif actor == "factory-orchestrator":
         allowed = in_run in ("design.json", "plan.json", "evals.json") or (in_run or "").startswith("evals/")
         if allowed and in_run != "design.json" and not run.design_approved():

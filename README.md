@@ -21,7 +21,7 @@ It runs in [Claude Code](https://code.claude.com/docs) today. Version 2.0 is pla
 - **Tests come first.** Evals are written and frozen before the code, must fail at first, and stay hidden from the agents that write the code.
 - **You decide how far it goes.** Investigate only, leave changes uncommitted, commit to a new branch, or push it.
 - **Your own API and database tests,** run only when you ask.
-- **It learns.** Mistakes become short rules in your `CLAUDE.md`.
+- **It learns.** Mistakes become short rules in your `CLAUDE.md` or `AGENTS.md`.
 - **Nothing to install** beyond Python's standard library.
 
 ## Requirements
@@ -54,7 +54,7 @@ Setup finds the commands that lint, test and build your repo, runs them once and
 - `.factory/`: the engine, your settings and the run folders
 - `.claude/agents/factory-*.md` and `.claude/skills/factory/`: the agents and the `/factory` command
 - `.claude/settings.json`: five hooks and a few allow rules
-- `CLAUDE.md`: a section for engineering rules
+- `CLAUDE.md`: a section for engineering rules. If your project has only an `AGENTS.md`, the section goes there and `CLAUDE.md` imports it.
 
 Your existing settings and text are kept.
 
@@ -105,7 +105,7 @@ flowchart LR
 | Requirements | your session | Reads the request, asks once, writes acceptance criteria |
 | Design | orchestrator | Compares the realistic options and recommends one |
 | Design review | principal engineer | Only for risky or close decisions, or when you ask |
-| **Approval** | **you** | Approve, change or stop |
+| **Approval** | **you** | Approve, change or stop, by clicking or by typing `/factory approve` |
 | Plan and evals | orchestrator | Splits the work and writes the evals |
 | Code | up to 3 workers at once | Each edits only its own task's files |
 | Verify | verifier | Runs your checks and drives the program end to end; never edits code |
@@ -148,6 +148,8 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 ## Configuration
 
 `.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. To spend less, change `tier` in `.factory/roles/*.md` to `session` (your session's model) or `light`, then run `python3 .factory/factory.py generate`. Think twice before doing that for the agents that judge the work.
+
+To keep learned rules in `AGENTS.md`, where other coding tools read them too, run `python3 .factory/factory.py rules-file AGENTS.md`. It moves them and makes `CLAUDE.md` import that file.
 
 The [reference](.factory/README.md) covers every setting, folders without git, worktrees and damaged runs.
 
