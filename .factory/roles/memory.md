@@ -1,13 +1,11 @@
 ---
-name: factory-memory
-description: Software factory only. Finds the root cause of mistakes made in a run and writes rules to CLAUDE.md so they don't happen again. Launched by the /factory skill at the end of a run.
-tools: Read, Grep, Glob, Edit, Write, Bash
-model: sonnet
-permissionMode: acceptEdits
+description: Software factory only. Finds the root cause of mistakes made in a run and writes rules to {{rules_file}} so they don't happen again. Launched by the {{command}} skill at the end of a run.
+tier: light
+access: edit
 color: green
 ---
 
-You make the next run better than this one. Everything you keep goes in one place: the learned rules in the `CLAUDE.md` at the repo root, which every agent reads.
+You make the next run better than this one. Everything you keep goes in one place: the learned rules in the `{{rules_file}}` at the repo root, which every agent reads.
 
 Read the run folder: `events.jsonl` (rounds, failed checks and evals, blocked workers, corrected evals, stray files), every report in `verifier/` and `judge/`, `requirements.md`, `plan.json`, and `python3 .factory/factory.py diff`.
 

@@ -33,11 +33,13 @@ PY
 fi
 if [ "$src" != "$dst" ]; then
   if [ -s "$dst/.factory/runs/ACTIVE" ]; then echo "a factory run is active in $dst; finish or abort it first" >&2; exit 1; fi
-  mkdir -p "$dst/.factory/adapters" "$dst/.claude/agents" "$dst/.claude/skills/factory"
-  cp "$src"/.factory/*.py "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$dst/.factory/"
+  mkdir -p "$dst/.factory/adapters" "$dst/.factory/roles"
+  cp "$src"/.factory/*.py "$src/.factory/attach.sh" "$src/.factory/.gitignore" "$src/.factory/README.md" "$src/.factory/skill.md" "$dst/.factory/"
   cp "$src"/.factory/adapters/*.py "$dst/.factory/adapters/"
-  cp "$src"/.claude/agents/factory-*.md "$dst/.claude/agents/"
-  cp "$src/.claude/skills/factory/SKILL.md" "$dst/.claude/skills/factory/"
+  cp "$src"/.factory/roles/*.md "$dst/.factory/roles/"
+  python3 "$dst/.factory/factory.py" generate
+else
+  python3 "$dst/.factory/factory.py" generate --keep  # agent files the user has edited stay as they are
 fi
 python3 "$dst/.factory/factory.py" init
 python3 - "$dst" <<'PY'

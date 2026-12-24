@@ -26,7 +26,7 @@ VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", 
 STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
           "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
           "run-flows": "factory-verifier", "record logs": "factory-log-checker", "record judge": "factory-judge", "record memory": "factory-memory"}
-CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
+CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init", "generate"}
 # Agents that write nothing but their own report.
 REPORT_FOLDERS = {"factory-log-checker": "log-check/", "factory-principal-engineer": "design-review/",
                   "factory-verifier": "verifier/", "factory-judge": "judge/"}
@@ -94,7 +94,7 @@ def without_report_text(command):
 
 # The engine, its settings and run state. The coding tool's own files are in its adapter.
 FACTORY_FILE = re.compile(
-    r"(?:^|/)\.factory(?:/(?:\*+|(?:factory|guard|paths)\.py|adapters(?:/.*)?|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh"
+    r"(?:^|/)\.factory(?:/(?:\*+|(?:factory|guard|paths|sources)\.py|skill\.md|(?:adapters|roles)(?:/.*)?|flows(?:\.py|/.*)?|local\.json|profile\.json|attach\.sh"
     r"|runs(?:/(?:\*+|ACTIVE|(?:requests|guarded)(?:/.*)?)?)?)?)?$"
     r"|^(?:\$\{?\w+\}?/)?state\.json$|\.factory/runs/.*state\.json$")
 WORKER_MAY_READ = re.compile(

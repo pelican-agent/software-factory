@@ -30,7 +30,7 @@ A failed verdict opens a repair round, three at most. After that the run stops a
 
 `factory.py` and the hooks in `.claude/settings.json` enforce the rest: agents can't commit, push, publish or write through connectors; workers edit only their task's files and can't read the evals; nothing is planned or built before you approve the design; evals, criteria and checks are frozen before coding, and evals must fail first; a PASS counts only for the exact code it was given on. Shell commands are matched by pattern, so treat this as a guardrail, not a sandbox. The engine also stops if HEAD or any branch or tag moved.
 
-- **Tune it:** `.factory/profile.json` holds the checks, convention files, notes for the agents, files to ignore, worker count and repair rounds. Agent prompts are in `.claude/agents/factory-*.md`.
+- **Tune it:** `.factory/profile.json` holds the checks, convention files, notes for the agents, files to ignore, worker count and repair rounds. Agent prompts are in `.factory/roles/` and the command's in `.factory/skill.md`. After an edit, run `python3 .factory/factory.py generate`, which writes the files Claude Code loads. An update replaces both.
 - **Another repo:** `.factory/attach.sh "/path/to/repo"`, then `/factory setup` there. Several paths work; so does running it again to update.
 - **No git:** the factory keeps a private baseline in `.factory/snapshot.git`. `python3 .factory/factory.py diff` shows the change either way.
 - **Worktrees:** a run belongs to the worktree it was started in, and its result stays there. A new worktree has these files only if you commit them.

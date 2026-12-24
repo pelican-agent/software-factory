@@ -147,7 +147,7 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 
 ## Configuration
 
-`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. To spend less, change the `model` line in `.claude/agents/factory-*.md`.
+`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds. To spend less, change `tier` in `.factory/roles/*.md` to `session` (your session's model) or `light`, then run `python3 .factory/factory.py generate`. Think twice before doing that for the agents that judge the work.
 
 The [reference](.factory/README.md) covers every setting, folders without git, worktrees and damaged runs.
 

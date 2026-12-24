@@ -21,13 +21,14 @@ TOOL_WORDS = re.compile(r"Claude Code|\.claude\b|AskUserQuestion|mcp__|PowerShel
 
 class Boundary(unittest.TestCase):
     def test_no_tool_names_outside_the_adapters(self):
-        for name in ("factory.py", "guard.py", "paths.py", "flows.py"):
+        for name in ("factory.py", "guard.py", "paths.py", "flows.py", "sources.py"):
             lines = (KIT / ".factory" / name).read_text().splitlines()
             found = [f"{name}:{number}: {line.strip()}" for number, line in enumerate(lines, 1) if TOOL_WORDS.search(line)]
             self.assertEqual(found, [])
 
     def test_adapter_is_complete(self):
-        for part in ("NAME", "FOLDER", "OWN_FILES", "ASK_WITH", "read_event", "refuse_call", "add_note", "hold"):
+        for part in ("NAME", "FOLDER", "OWN_FILES", "ASK_WITH", "read_event", "refuse_call", "add_note", "hold", "WORDS",
+                     "agent_file", "skill_file"):
             self.assertTrue(hasattr(tool, part), part)
 
 

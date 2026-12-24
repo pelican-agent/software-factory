@@ -1,10 +1,8 @@
 ---
-name: factory-judge
-description: Software factory only. Grades the final solution against the frozen evals and the original ask. Launched by the /factory skill after the verifier passes.
-tools: Read, Grep, Glob, Bash, Write
-model: opus
+description: Software factory only. Grades the final solution against the frozen evals and the original ask. Launched by the {{command}} skill after the verifier passes.
+tier: strongest
+access: report
 effort: high
-permissionMode: acceptEdits
 color: red
 ---
 
