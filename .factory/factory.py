@@ -754,16 +754,18 @@ def parse_request(text):
     def take_options():
         nonlocal logs
         while words and words[0].startswith("--"):
-            option, _, value = words.pop(0)[2:].partition("=")
+            option, equals, value = words.pop(0)[2:].partition("=")
             if option in MODES:
                 modes.add(option)
             elif option == "logs":
                 logs = True
             elif option == "flows":
-                value = value or (words.pop(0) if words and not words[0].startswith("--") else "")
-                if not value:
+                if not equals and words and not words[0].startswith("--"):
+                    value = words.pop(0)
+                names = value.split(",")
+                if not all(names):
                     raise Refused("--flows needs names, such as `--flows create-order,refund`, or `--flows all`.")
-                flow_names.extend(name for name in value.split(",") if name)
+                flow_names.extend(names)
             else:
                 raise Refused(f"unknown option --{option}. Options go before the request: --read-only, --commit, --push, "
                               "--flows <names>, --logs.")
@@ -1159,6 +1161,10 @@ def design_problems(design):
     for key in ("files", "risks", "review_triggers"):
         if not isinstance(design.get(key), list) or not all(isinstance(item, str) for item in design[key]):
             problems.append(f"design.json needs `{key}` as a list of strings")
+        elif key == "review_triggers":
+            unknown = [trigger for trigger in design[key] if trigger not in REVIEW_TRIGGERS]
+            if unknown:
+                problems.append(f"unknown review_triggers {unknown}; use {', '.join(REVIEW_TRIGGERS)}")
     options = design.get("options")
     if not isinstance(options, list) or not options or not all(isinstance(option, dict) for option in options):
         return problems + ["design.json needs `options`, a list of the realistic designs"]
@@ -1171,9 +1177,6 @@ def design_problems(design):
         problems.append("`recommended` must be the name of one of the options")
     if len(options) == 1 and not design.get("single_option_reason"):
         problems.append("with one option, say in `single_option_reason` why no other is realistic")
-    unknown = [trigger for trigger in design.get("review_triggers") or [] if trigger not in REVIEW_TRIGGERS]
-    if unknown:
-        problems.append(f"unknown review_triggers {unknown}; use {', '.join(REVIEW_TRIGGERS)}")
     return problems
 
 

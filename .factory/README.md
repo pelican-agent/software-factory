@@ -26,6 +26,8 @@ It asks its questions and shows you the design to approve, then runs alone and l
 | Grade | `factory-judge` | `judge/report.md`, `judge/grades.json` |
 | Lessons | `factory-memory` | rules in `CLAUDE.md` |
 
+Use `--flows create-order,refund` or `--flows=create-order,refund` to select multiple flows. Each name must be present. An empty `--flows=` stops the request.
+
 Before `plan-ok` runs the first eval, it checks every entry in `evals.json`. A command needs a nonblank `run` string. If you set `timeout`, use a positive, finite number of seconds. Use an integer for `expect_exit` (default `0`). A rubric needs a nonblank `question` string.
 
 A failed verdict opens a repair round, three at most. After that the run stops and reports what still fails.

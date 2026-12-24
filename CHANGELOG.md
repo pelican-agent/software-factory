@@ -12,6 +12,10 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 ### Fixed
 
 - `plan-ok` now reports invalid eval fields before running any commands. Previously, a malformed `run` value could crash the engine after earlier evals had already run.
+- `design-ok` reports malformed `review_triggers` without a traceback.
+- An empty `--flows=` no longer takes the first word of the request as a flow name. The command also rejects empty names between commas.
+- Flow validation reports malformed IPv6 hosts and invalid port numbers in `base_url`.
+- Flows close HTTP error responses even when the connection drops while reading the body.
 
 ## [1.1.0] - 2026-12-24
 

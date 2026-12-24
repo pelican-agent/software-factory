@@ -160,6 +160,7 @@ class Validation(DesignTest):
         option = {"name": "A", "summary": "s", "tradeoffs": {"correctness": "x"}}
         for changes, because in (({"reason": ""}, "`reason`"), ({"options": []}, "`options`"), ({"options": [option]}, "tradeoffs"),
                                  ({"recommended": "B"}, "`recommended`"), ({"single_option_reason": ""}, "single_option_reason"),
+                                 ({"review_triggers": 1}, "list of strings"), ({"review_triggers": [{}]}, "list of strings"),
                                  ({"review_triggers": ["vibes"]}, "vibes"), ({"files": "src"}, "`files`")):
             with self.subTest(changes=changes):
                 self.run_file("design.json", {**json.loads(self.design_text()), **changes})
