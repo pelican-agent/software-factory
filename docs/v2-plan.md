@@ -1,6 +1,6 @@
 # Version 2.0: one factory, several coding agents
 
-Status: **in progress**, steps 1 to 3a are built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
+Status: **in progress**, steps 1 to 3a are built, and 3b in part. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
 
 ## Goal
 
@@ -141,6 +141,21 @@ All output together was 27% of the cost. Of the text written, 52% was designs, p
 | **Start runs in a new session,** not at the end of a long one. Advice in the docs. | Large when the session is long | None |
 | **Compact JSON** in the files agents exchange | About 12% of those files, well under 1% of the cost | None |
 
+### What is built, and what it saves
+
+Checked against the first real run (1,082k tokens, counted as plain input). These are calculations on recorded calls, not new runs.
+
+| Change | Saves on that run | State |
+|---|---|---|
+| Usage summary per run | nothing by itself | built; gives the same numbers as the analysis above |
+| Next step comes along with an agent's answer; waves start by themselves | 6% (5 of 30 calls). Less than the 10-12% expected, because launching an agent and waiting for it still takes two calls. | built, falls back to asking if the hook doesn't fire |
+| Don't read the engine's source | 36k tokens before the run, about 3% | built, an instruction only |
+| No memory agent after a clean run | about 9%, with the calls around it | built; verifier and judge can report a lesson |
+| Skills per agent | unknown | built, off by default |
+| Shorter reports, simplified English, compact JSON | about 5% expected | **waits for live runs**, because it changes what the judging agents write |
+
+Together about 15-18% on a clean run like that one, so the 20% goal is **not reached yet** and not proven. A run with repairs saves less. Whether the hook fires when a background agent reports back is documented, but not confirmed in a real session yet.
+
 ### Ponytail and caveman
 
 Both are prompt files for coding agents. The numbers they advertise are their own.
@@ -209,7 +224,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | 2 | **One source for roles and the skill,** Claude files generated from it | Built: all 8 files have the same instructions and settings as before, and Claude Code loads them |
 | 3 | **Rules file setting and typed approval** | Built: tests cover both layouts, moving between them, and both ways to approve. Default installs are byte for byte the same. |
 | 3a | **Model tiers** in the role files and `profile.json` | Built: tests cover a weaker and an unknown model. Reading the model works on all 7 agents of the first real run. |
-| 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | At least 20% cheaper on the three test requests, with no loss in quality |
+| 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | Partly built. Open: live comparison, at least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** (also: the engine's own messages still say `/factory`) | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |
 | 5 | **Installer and move from 1.x** | Updating a real 1.x project loses nothing; running it twice changes nothing |
 | 6 | **Trial and release** | A real run in each tool, in every mode; docs updated; `v2.0.0` tagged |

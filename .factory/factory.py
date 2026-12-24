@@ -447,7 +447,8 @@ def tool_words():
 def tool_files():
     """The agents and the factory command as the coding tool wants them: path to text."""
     roles, models = read_roles(tool_words()), agent_models()
-    return dict([tool.agent_file(role, models[role.name]) for role in roles] + [tool.skill_file(read_skill(tool_words()))])
+    skills = skill_settings(roles)
+    return dict([tool.agent_file(role, models[role.name], skills.get(short_name(role.name), ())) for role in roles] + [tool.skill_file(read_skill(tool_words()))])
 
 
 def short_name(agent):
@@ -465,6 +466,21 @@ def model_settings(changes=None):
         if model and not (isinstance(model, str) and tool.accepts_model(model)):
             raise Refused(f"{model!r} is not a model name {tool.NAME} knows")
     return {name: model for name, model in settings.items() if model}
+
+
+def skill_settings(roles):
+    """Skills the user has installed and wants an agent to start with: agent to skill names."""
+    everything = (load(PROFILE) or {}).get("skills", {})
+    settings = everything.get(tool.KEY, {}) if isinstance(everything, dict) else None
+    agents = {short_name(role.name) for role in roles}
+    if not isinstance(settings, dict) or not all(
+            isinstance(names, list) and all(isinstance(name, str) and re.fullmatch(r"[\w-]+(?::[\w-]+)?", name) for name in names)
+            for names in settings.values()):
+        raise Refused(f'`skills` in .factory/profile.json must look like {{"{tool.KEY}": {{"worker": ["skill-name"]}}}}')
+    unknown = sorted(set(settings) - agents)
+    if unknown:
+        raise Refused(f"`skills` in .factory/profile.json names unknown agents: {', '.join(unknown)}. Use {', '.join(sorted(agents))}")
+    return settings
 
 
 def agent_models():

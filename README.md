@@ -31,7 +31,7 @@ It runs in [Claude Code](https://code.claude.com/docs) today. Version 2.0 is pla
 - Python 3.9 or later, and git
 - Optional: the Atlassian connector for Jira tickets, `psql` for database tests, a Grafana connector for log checks
 
-Each run starts at least six agents, mostly on Opus, so it uses far more than a normal session. See [Configuration](#configuration) to spend less.
+Each run starts at least five agents, mostly on Opus, so it uses far more than a normal session. The report shows what each one used.
 
 ## Install
 
@@ -53,7 +53,7 @@ Setup finds the commands that lint, test and build your repo, runs them once and
 
 - `.factory/`: the engine, your settings and the run folders
 - `.claude/agents/factory-*.md` and `.claude/skills/factory/`: the agents and the `/factory` command
-- `.claude/settings.json`: five hooks and a few allow rules
+- `.claude/settings.json`: six hooks and a few allow rules
 - `CLAUDE.md`: a section for engineering rules. If your project has only an `AGENTS.md`, the section goes there and `CLAUDE.md` imports it.
 
 Your existing settings and text are kept.
@@ -110,7 +110,7 @@ flowchart LR
 | Code | up to 3 workers at once | Each edits only its own task's files |
 | Verify | verifier | Runs your checks and drives the program end to end; never edits code |
 | Grade | judge | Checks every eval and criterion against your original words |
-| Learn | memory | Turns mistakes into rules |
+| Learn | memory | Turns mistakes into rules. Skipped when nothing went wrong. |
 
 A failed verdict opens a repair round, three at most. Then it stops and tells you what still fails.
 
@@ -157,6 +157,8 @@ python3 .factory/factory.py models worker=sonnet
 ```
 
 The report names the model each agent really ran on, and points out when it isn't the one you chose. A weaker model for the agents that judge the work makes the checks weaker too.
+
+**To spend less,** start a run in a new session. Your session reads its whole conversation again at every step, so a long one makes the run expensive. `python3 .factory/factory.py usage` shows where the tokens of the last run went.
 
 To keep learned rules in `AGENTS.md`, where other coding tools read them too, run `python3 .factory/factory.py rules-file AGENTS.md`. It moves them and makes `CLAUDE.md` import that file.
 

@@ -69,6 +69,27 @@ class Choosing(ModelsTest):
         self.assertIn("factory-judge.md was edited by hand", self.factory("models", "judge=sonnet"))
 
 
+class Skills(ModelsTest):
+    """Optional: a skill the user has installed, such as ponytail for the worker."""
+
+    def test_skill_reaches_only_its_agent(self):
+        self.edit_json(".factory/profile.json", skills={"claude": {"worker": ["ponytail", "my-plugin:style"]}, "codex": {"judge": ["x"]}})
+        self.factory("generate")
+        with_skills = [path.name for path in self.repo.glob(".claude/agents/*.md") if "\nskills: " in path.read_text()]
+        self.assertEqual(with_skills, ["factory-worker.md"])
+        self.assertIn("\nskills: [ponytail, my-plugin:style]\n", (self.repo / ".claude/agents/factory-worker.md").read_text())
+
+    def test_none_by_default(self):
+        self.assertFalse(any("\nskills: " in path.read_text() for path in self.repo.glob(".claude/agents/*.md")))
+
+    def test_mistakes_are_refused(self):
+        for skills, because in (({"claude": {"wroker": ["x"]}}, "wroker"), ({"claude": {"worker": "x"}}, "must look like"),
+                                ({"claude": {"worker": ["x\nmodel: haiku"]}}, "must look like"), (["x"], "must look like")):
+            with self.subTest(skills):
+                self.edit_json(".factory/profile.json", skills=skills)
+                self.refused("generate", because=because)
+
+
 class Reporting(ModelsTest):
     def agent_stops(self, agent, *models, **data):
         """An agent finishes; its transcript names the models it ran on."""

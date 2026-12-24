@@ -6,6 +6,8 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
+- The report and `python3 .factory/factory.py usage` show the tokens each agent used.
+- An agent can start with a skill you have installed, set under `skills` in `profile.json`.
 - Choose the model per agent or tier with `python3 .factory/factory.py models`. The report names the model each agent really ran on and points out when it isn't the chosen one.
 - Learned rules can live in `AGENTS.md`: `python3 .factory/factory.py rules-file AGENTS.md`.
 - Design approval: the factory compares options, and nothing is built until you approve the design. A principal engineer agent reviews risky ones first.
@@ -16,6 +18,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Changed
 
+- Runs use fewer tokens: the next step comes along with each agent's answer, and the memory agent runs only when something went wrong or an agent reports a lesson.
 - Typing `/factory approve` counts only for the version of the design you were shown last, and only on its own: `approve, but ...` approves nothing.
 - Agent and command prompts now live in `.factory/roles/` and `.factory/skill.md`. The files in `.claude/` are generated from them with `python3 .factory/factory.py generate`.
 - Workers follow explicit standards for simplicity, naming and docstrings.

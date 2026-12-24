@@ -138,10 +138,11 @@ def with_header(source, lines):
     return "\n".join(["---", note, *lines, "---", ""]) + source.body
 
 
-def agent_file(role, model):
+def agent_file(role, model, skills=()):
     header = role.header
     lines = [f"name: {role.name}", f"description: {header['description']}", TOOLS[header["access"]], f"model: {model}"]
     lines += [f"effort: {header['effort']}"] if "effort" in header else []
+    lines += [f"skills: [{', '.join(skills)}]"] if skills else []
     lines += ["permissionMode: acceptEdits"]
     lines += [f"color: {header['color']}"] if "color" in header else []
     return f"{FOLDER}/agents/{role.name}.md", with_header(role, lines)
