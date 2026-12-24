@@ -8,6 +8,10 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 - Requirements, designs, plans and reports follow writing rules based on ASD-STE100, simplified technical English: short active sentences, one word for one thing, exact numbers. They are in `.factory/writing.md`.
 
+### Fixed
+
+- `plan-ok` now reports invalid eval fields before running any commands. Previously, a malformed `run` value could crash the engine after earlier evals had already run.
+
 ## [1.1.0] - 2026-12-24
 
 To update a project, run `attach.sh` on it again. Finish or abort any active run first.
