@@ -4,7 +4,11 @@
 import json
 import os
 import socket
+import struct
+import subprocess
 import sys
+import threading
+import time
 import unittest
 
 from postgres import PASSWORD, Postgres, server_programs
@@ -14,7 +18,7 @@ sys.path.insert(0, str(KIT / ".factory"))
 import flows  # noqa: E402
 
 SERVICE = '''
-import json, os, subprocess, sys
+import json, os, socketserver, subprocess, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 STATUS = open("src/app.txt").read().strip()
 orders = {}
@@ -30,15 +34,19 @@ class Service(BaseHTTPRequestHandler):
         order = orders.get(self.path.rpartition("/")[2])
         self.reply(200 if order else 404, order or {})
     def do_POST(self):
-        if self.headers.get("Authorization") != "Bearer s3cret-token": return self.reply(401, {"you sent": self.headers.get("Authorization")})
         order = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.headers.get("Authorization") != "Bearer s3cret-token": return self.reply(401, {"you sent": self.headers.get("Authorization")})
         order.update(id=str(len(orders) + 1), status=STATUS, seen=self.headers["X-Request-Id"])
         orders[order["id"]] = order
         if os.environ.get("ORDERS_SQL"):
             subprocess.Popen(["sh", "-c", "sleep 1; " + os.environ["ORDERS_SQL"]], env={**os.environ, "SKU": order["sku"], "STATUS": STATUS})
         self.reply(201, {"order": order})
     def log_message(self, *args): pass
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Service).serve_forever()
+class LocalServer(HTTPServer):
+    def server_bind(self):  # HTTPServer's own looks up the host name, which can take minutes on hosted Macs
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+LocalServer(("127.0.0.1", int(sys.argv[1])), Service).serve_forever()
 '''
 
 
@@ -206,12 +214,13 @@ class Running(FlowTest):
         self.assertIn("no such luck", self.failure(start="echo no such luck; exit 1"))
 
     def test_stale_service_is_not_mistaken_for_this_code(self):
-        import subprocess
         other = subprocess.Popen(["python3", "src/service.py", str(self.port)], cwd=self.repo)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
+        deadline = time.monotonic() + 20
         while not flows.answers(f"http://127.0.0.1:{self.port}/health"):
-            pass
+            self.assertLess(time.monotonic(), deadline, "the service did not come up")
+            time.sleep(0.1)
         self.assertIn("already answers", self.failure())
         self.write("src/app.txt", "new\n")
         self.flow(start="", steps=[{"http": "GET /health", "expect": 200}])
@@ -283,6 +292,31 @@ def flows_query(test, sql, values):
         os.environ.pop("PGPASSFILE")
         if previous:
             os.environ["PGPASSFILE"] = previous
+
+
+class BrokenConnections(unittest.TestCase):
+    def call(self, response):
+        """Send `response` to one request, then reset the connection."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve():
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            connection.sendall(response)
+            time.sleep(0.2)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            connection.close()
+        threading.Thread(target=serve, daemon=True).start()
+        return flows.call("GET", f"http://127.0.0.1:{listener.getsockname()[1]}/", {}, None)
+
+    def test_refusal_keeps_its_status(self):
+        self.assertEqual(self.call(b"HTTP/1.1 401 No\r\nContent-Length: 99\r\n\r\npart")[0], 401)
+
+    def test_other_broken_answers_are_a_flow_problem(self):
+        for response in (b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\npart", b"not http at all\r\n\r\n", b""):
+            with self.subTest(response), self.assertRaises(flows.FlowProblem):
+                self.call(response)
 
 
 class Validation(unittest.TestCase):

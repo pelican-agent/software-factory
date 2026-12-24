@@ -12,9 +12,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: python3 --version
       - run: tests/engine.sh
       - run: tests/no_git.sh
-      - run: python3 -m unittest discover -s tests
+      - run: python3 -m unittest discover -v -s tests

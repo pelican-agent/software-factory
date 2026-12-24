@@ -7,6 +7,7 @@ it, so its result doesn't rest on an agent's word. Database access is read-only,
 password in ~/.pgpass by itself. Connection details live in .factory/local.json, which git ignores.
 """
 import csv
+import http.client
 import io
 import json
 import os
@@ -236,8 +237,11 @@ def call(method, url, headers, body):
         with urllib.request.build_opener(*handlers).open(request, timeout=SECONDS_PER_CALL) as response:
             return response.status, response.read().decode(errors="replace")
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode(errors="replace")
-    except (OSError, ValueError) as e:
+        try:
+            return e.code, e.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException):  # a service may refuse a request without reading all of it
+            return e.code, "(the connection closed before the whole response arrived)"
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise FlowProblem(f"{method} {url}: {getattr(e, 'reason', e)}")
 
 
