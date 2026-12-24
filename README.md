@@ -2,7 +2,7 @@
 
 ![From request to verified code: a factory line with five stations, which are design, you approve, build, verify and grade.](docs/social-preview.png)
 
-[![CI](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/rrvrs/software-factory/actions/workflows/ci.yml)
+[![CI](https://github.com/pelican-agent/software-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/pelican-agent/software-factory/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
@@ -61,7 +61,7 @@ Each run starts at least five agents, mostly on Opus, so it uses far more than a
 Install the plugin once, inside Claude Code, and use it in every repo:
 
 ```text
-/plugin marketplace add rrvrs/software-factory
+/plugin marketplace add pelican-agent/software-factory
 /plugin install factory@software-factory
 ```
 
@@ -75,7 +75,7 @@ The plugin adds nothing to a repo except a `.factory/` folder that git ignores. 
 Choose this when a team wants the same version for everyone, checked in with the code.
 
 ```bash
-git clone https://github.com/rrvrs/software-factory.git
+git clone https://github.com/pelican-agent/software-factory.git
 software-factory/.factory/attach.sh "/path/to/your/repo"
 ```
 
@@ -210,7 +210,7 @@ To remove it, delete `.factory`, `.claude/agents/factory-*` and `.claude/skills/
 
 Bug reports, ideas and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and please follow the [code of conduct](CODE_OF_CONDUCT.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
-Use [issues](https://github.com/rrvrs/software-factory/issues) for questions too. [@rrvrs](https://github.com/rrvrs) maintains the project and reviews every change.
+Use [issues](https://github.com/pelican-agent/software-factory/issues) for questions too. [@rrvrs](https://github.com/rrvrs) maintains the project and reviews every change.
 
 ## License
 

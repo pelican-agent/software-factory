@@ -11,6 +11,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 ### Changed
 
 - The factory needs Python 3.11 or later, because 3.9 and 3.10 no longer get security fixes. If `python3` is older, it looks for a newer one by itself. If there is none, the installer stops before it changes your project.
+- The repository moved to `pelican-agent/software-factory`. GitHub redirects the old links and git addresses.
 - Requirements, designs, plans and reports follow writing rules based on ASD-STE100, simplified technical English: short active sentences, one word for one thing, exact numbers. They are in `.factory/writing.md`.
 
 ### Fixed
@@ -77,5 +78,5 @@ The first numbered release. Everything below came after the initial commit.
 - The guard for the factory's own files now looks at what a command writes to. It also catches deleting the whole folder, paths held in variables, and tools such as `perl -pi`, `ln` and `dd`.
 - Agents can't read stored database credentials, run database clients directly, or change data through a connector's SQL.
 
-[1.1.0]: https://github.com/rrvrs/software-factory/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/rrvrs/software-factory/releases/tag/v1.0.0
+[1.1.0]: https://github.com/pelican-agent/software-factory/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/pelican-agent/software-factory/releases/tag/v1.0.0
