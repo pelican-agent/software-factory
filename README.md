@@ -1,6 +1,6 @@
 # Software factory for Claude Code
 
-Give it a request or a Jira ticket. It asks its questions once, then plans, codes, verifies and grades on its own, and leaves the result **uncommitted** in your working tree for you to review.
+Give it a request or a Jira ticket. It asks its questions, shows you the design to approve, then codes, verifies and grades on its own, and leaves the result **uncommitted** in your working tree for you to review.
 
 Attach it to any project with one command. Python standard library only.
 
@@ -29,6 +29,9 @@ Open that repo in Claude Code:
 | Stage | Who | What |
 |---|---|---|
 | Requirements | your session | Reads the request, asks once, writes acceptance criteria |
+| Design | orchestrator | Compares the realistic options and recommends one |
+| Design review | principal engineer | Only for migrations, shared interfaces, security, new layers or close calls, or when you ask |
+| **Approval** | **you** | Approve, change or stop, before any code is written |
 | Plan and evals | orchestrator | Splits the work and writes the evals before any code exists |
 | Code | up to 3 workers in parallel | Each edits only its own task's files and can't see the evals |
 | Verify | verifier | Runs your checks, drives the program end to end, never edits code |
@@ -42,24 +45,25 @@ A failed verdict opens a repair round, three at most. Then it stops and tells yo
 A small engine (`.factory/factory.py`) and Claude Code hooks hold the line, so these don't depend on an agent's word:
 
 - No commits, pushes, publishing, deploys or connector writes during a run.
+- No plan, evals or code before you approve the design. A change to the design needs your approval again.
 - Workers can't edit files their task doesn't own.
-- Evals are frozen before coding, and must fail first.
-- A PASS is refused while a check or eval fails, and counts only for the exact code it was given on.
+- Evals, criteria and checks are frozen before coding, and evals must fail first.
+- A PASS is refused while a check or eval fails or a changed file belongs to no task, and counts only for the exact code it was given on.
 - Checks that already fail stop the run until you decide.
 
 **This is a guardrail, not a sandbox.** Shell commands are matched by pattern, so an unusual one can get through. Don't run it where the shell can reach production credentials.
 
-Each run starts at least five agents, mostly on Opus by default, so it uses far more than a normal session. Change the `model` lines in `.claude/agents/factory-*.md` to spend less.
+Each run starts at least six agents, mostly on Opus by default, so it uses far more than a normal session. Change the `model` lines in `.claude/agents/factory-*.md` to spend less.
 
 ## What it adds to your repo
 
-`.factory/`, `.claude/agents/factory-*.md`, `.claude/skills/factory/`, three hooks and a few allow rules in `.claude/settings.json`, and a section in `CLAUDE.md`. Existing settings and text are kept. [.factory/README.md](.factory/README.md) covers tuning, updating and removing it.
+`.factory/`, `.claude/agents/factory-*.md`, `.claude/skills/factory/`, five hooks and a few allow rules in `.claude/settings.json`, and a section in `CLAUDE.md`. Existing settings and text are kept. [.factory/README.md](.factory/README.md) covers tuning, updating and removing it.
 
 It detects JavaScript/TypeScript, Python, Java, Kotlin, Go, Rust, C#, Ruby, PHP, Elixir, Dart and Swift, and monorepos of them. For anything else, `/factory setup` helps you list the checks.
 
 ## Contributing
 
-Run `tests/engine.sh` and `tests/no_git.sh`; no dependencies or API key needed. A new guard needs a test for what it blocks and one for what it must still allow. If you change a prompt, say in the pull request what run made you change it.
+Run `tests/engine.sh`, `tests/no_git.sh` and `python3 -m unittest discover -s tests`; no dependencies or API key needed. A new guard needs a test for what it blocks and one for what it must still allow. If you change a prompt, say in the pull request what run made you change it.
 
 ## License
 

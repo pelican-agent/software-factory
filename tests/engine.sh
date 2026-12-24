@@ -35,6 +35,7 @@ J
 echo 'import {sub} from "../../../../src/sub.mjs"; if(sub(3,1)!==2)process.exit(1)' > $D/evals/e1.mjs
 echo 'import {sub} from "../../../../src/sub.mjs"; try{sub("a",1)}catch{process.exit(0)} process.exit(1)' > $D/evals/e2.mjs
 echo '{"tasks":[{"id":"T1","title":"sub","goal":"g","files":["src/sub.mjs"],"done_when":"d","covers":["AC1","AC2"]},{"id":"T2","title":"doc","goal":"g","files":["docs/**"],"done_when":"d"},{"id":"T3","title":"after","goal":"g","files":["src/*.mjs"],"done_when":"d"}]}' > $D/plan.json
+no_ "plan before the design is approved" $F plan-ok; yes_ "design approved" python3 $K/tests/approve_design.py
 no_ "missing e2e category" $F plan-ok
 python3 - $D <<'P'
 import json,sys

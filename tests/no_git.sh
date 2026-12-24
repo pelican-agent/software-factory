@@ -20,7 +20,7 @@ run = 'python3 -c "from app.greet import hi; assert hi()==1"'
 json.dump({"evals": [{"id": f"E{i}", "category": c, "covers": ["AC1"], "run": run}
           for i, c in enumerate(["correctness", "edge_case", "end_to_end"])]}, open(sys.argv[1] + "/evals.json", "w"))
 E
-y plan $F plan-ok; y wave $F wave
+y "design approved" python3 "$K/tests/approve_design.py"; y plan $F plan-ok; y wave $F wave
 hook(){ python3 -c "import json,sys;print(json.dumps(dict(session_id='S',cwd=sys.argv[3],agent_id='x',agent_type='factory-worker',tool_name=sys.argv[1],tool_input=json.loads(sys.argv[2]))))" "$1" "$2" "$PWD" |
   CLAUDE_PROJECT_DIR="$PWD" sh -c "$(python3 -c "import json;print(json.load(open('.claude/settings.json'))['hooks']['PreToolUse'][0]['hooks'][0]['command'])")"; }
 [ -z "$(hook Write "{\"file_path\":\"$PWD/app/greet.py\"}")" ] && echo "ok owned write" || bad "owned write"

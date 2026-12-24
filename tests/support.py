@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from approve_design import SMALL_DESIGN, answer, question_in
+
 KIT = Path(__file__).resolve().parents[1]
 SESSION = "session-under-test"
 
@@ -89,6 +91,18 @@ class FactoryTest(unittest.TestCase):
         self.run_file("requirements.md", "# Change app\n- AC1: app says new\n- AC2: other is untouched\n")
         return out
 
+    def design(self, **changes):
+        self.run_file("design.json", {**SMALL_DESIGN, **changes})
+        return self.factory("design-ok")
+
+    def answer_design(self, choice="Approve", question=None, session=SESSION, agent=None):
+        event = json.loads(answer(question or question_in(self.factory("next")), choice, session))
+        return self.hook("post", agent, session, tool_name=event["tool_name"], tool_response=event["tool_response"])
+
+    def approve(self, **changes):
+        self.design(**changes)
+        self.answer_design()
+
     def plan(self, **task):
         self.run_file("plan.json", {"tasks": [{"id": "T1", "title": "app", "goal": "say new", "files": ["src/app.txt"],
                                                "done_when": "it says new", "covers": ["AC1", "AC2"], **task}]})
@@ -101,6 +115,7 @@ class FactoryTest(unittest.TestCase):
         """From start to finished code, ready for the verifier."""
         self.start(*options)
         self.factory("checks", "--baseline")
+        self.approve()
         self.plan()
         self.factory("plan-ok")
         self.factory("wave")

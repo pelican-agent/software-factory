@@ -49,7 +49,9 @@ cfg = json.loads(path.read_text()) if path.exists() else {}
 run = 'f="$CLAUDE_PROJECT_DIR/.factory/factory.py"; [ -f "$f" ] || exit 0; exec python3 "$f" hook '
 hooks = cfg.setdefault("hooks", {})
 for event, arg, matcher, timeout in (
-    ("PreToolUse", "pre", "^(Bash|PowerShell|Read|Grep|Glob|Edit|Write|NotebookEdit)$|^mcp__", 20),
+    ("PreToolUse", "pre", "^(Bash|PowerShell|Read|Grep|Glob|Edit|Write|NotebookEdit|AskUserQuestion)$|^mcp__", 20),
+    ("PostToolUse", "post", "^AskUserQuestion$", 20),
+    ("UserPromptExpansion", "command", "^factory$", 20),
     ("Stop", "stop", None, 30),
     ("SubagentStop", "subagent-stop", "^factory-", 30)):
     keep = [g for g in hooks.get(event, []) if ".factory/factory.py" not in json.dumps(g)]

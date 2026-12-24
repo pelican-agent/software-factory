@@ -53,7 +53,8 @@ class FrozenRules(FactoryTest):
 class MalformedFiles(FactoryTest):
     def test_malformed_plan_and_evals_are_refused_without_a_crash(self):
         self.start()
-        self.plan()
+        self.factory("checks", "--baseline")
+        self.approve()
         for name, content in (("evals.json", {"evals": ["E1"]}), ("evals.json", []), ("evals.json", {"evals": {"id": "E1"}}),
                               ("plan.json", {"tasks": [{"id": "T1", "files": "src/app.txt"}]}), ("plan.json", {"tasks": [{"id": ["T1"]}]})):
             with self.subTest(name=name, content=content):

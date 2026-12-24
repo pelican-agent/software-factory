@@ -31,6 +31,16 @@ CLAUDE_MD = ROOT / "CLAUDE.md"
 RULES_START = "<!-- factory:rules:start -->"
 RULES_END = "<!-- factory:rules:end -->"
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
+TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
+# What makes a design worth a principal engineer's time before the user sees it.
+REVIEW_TRIGGERS = {
+    "data_migration": "database schema or data migration",
+    "shared_interface": "public API or shared interface change",
+    "new_dependency_or_layer": "new dependency, service or architectural layer",
+    "security": "authentication, security or tenant isolation",
+    "close_or_irreversible": "options are close, or hard to reverse later",
+    "user_requested": "the user asked for it",
+}
 # Factory bookkeeping, never part of the code being verified.
 EXCLUDE = (".factory", ".claude", "CLAUDE.md")
 SNAPSHOT = FDIR / "snapshot.git"
@@ -238,6 +248,29 @@ class Run:
         if cur != self.s["baseline"]:
             raise Refused("git HEAD, branch, or refs moved since the run started. The factory never "
                           "commits. Tell the user; do not try to undo it.")
+
+    def design_hash(self):
+        """Approval covers the requirements too: the same design for a different ask is a different decision."""
+        return digest(self.dir / "requirements.md", self.dir / "design.json")[:12]
+
+    def design_review(self):
+        """The principal engineer's review, only if it was of the design as it is now."""
+        review = self.s["design"]["review"]
+        return review if review and review["design"] == self.design_hash() else None
+
+    def design_review_due(self):
+        design = load_design(self)
+        return bool(design.get("review_triggers") or self.s["design"]["review_requested"]) and not self.design_review()
+
+    def design_checked(self):
+        return self.s["design"]["checked"] == self.design_hash()
+
+    def design_approved(self):
+        return self.s["design"]["approved"] == self.design_hash()
+
+    def check_design_approved(self):
+        if not self.design_approved():
+            raise Refused("the user has not approved the design as it is now. Run `factory.py next`.")
 
     def unowned_changes(self):
         """Files changed in this run that no task owns, however the change was made."""
@@ -468,7 +501,7 @@ def cmd_start(a):
     slug = re.sub(r"[^a-z0-9]+", "-", a.title.lower()).strip("-")[:40] or "run"
     rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + slug
     d = RUNS / rid
-    for sub in ("evals", "verifier", "judge", "memory", "logs"):
+    for sub in ("design-review", "evals", "verifier", "judge", "memory", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     (d / "CLAUDE.md.before").write_text(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
     save(d / "state.json", {
@@ -476,6 +509,7 @@ def cmd_start(a):
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
+        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
     write_atomic(d / "session", a.session or "")
     write_atomic(ACTIVE, rid)
@@ -572,8 +606,127 @@ def criteria(r):
     return re.findall(r"^\s*[-*]\s*\**(AC\d+)\b", p.read_text(), re.M) if p.exists() else []
 
 
+def load_design(r):
+    design = load(r.dir / "design.json", {})
+    if not isinstance(design, dict):
+        raise Refused(f"{r.rel}/design.json must be an object")
+    return design
+
+
+def design_problems(design):
+    problems = [f"design.json needs `{key}`" for key in ("problem", "recommended", "reason", "contracts", "test_approach")
+                if not (isinstance(design.get(key), str) and design[key].strip())]
+    for key in ("files", "risks", "review_triggers"):
+        if not isinstance(design.get(key), list) or not all(isinstance(item, str) for item in design[key]):
+            problems.append(f"design.json needs `{key}` as a list of strings")
+    options = design.get("options")
+    if not isinstance(options, list) or not options or not all(isinstance(option, dict) for option in options):
+        return problems + ["design.json needs `options`, a list of the realistic designs"]
+    for option in options:
+        tradeoffs = option.get("tradeoffs")
+        missing = [key for key in TRADEOFFS if not (isinstance(tradeoffs, dict) and tradeoffs.get(key))]
+        if not option.get("name") or not option.get("summary") or missing:
+            problems.append(f"option {option.get('name')!r} needs a name, a summary and tradeoffs for {', '.join(TRADEOFFS)}")
+    if design.get("recommended") not in [option.get("name") for option in options]:
+        problems.append("`recommended` must be the name of one of the options")
+    if len(options) == 1 and not design.get("single_option_reason"):
+        problems.append("with one option, say in `single_option_reason` why no other is realistic")
+    unknown = [trigger for trigger in design.get("review_triggers") or [] if trigger not in REVIEW_TRIGGERS]
+    if unknown:
+        problems.append(f"unknown review_triggers {unknown}; use {', '.join(REVIEW_TRIGGERS)}")
+    return problems
+
+
+def approval_question(r):
+    """The exact words the approval hook looks for, tied to this version of the design."""
+    return f"Approve this design? [design {r.design_hash()}]"
+
+
+def design_page(r):
+    """What the user approves, built from design.json so nothing is left out or added on the way."""
+    design, review = load_design(r), r.design_review()
+    lines = [f"# Design: {r.s['title']}", "", design["problem"], "", "## Options"]
+    for option in design["options"]:
+        lines += ["", f"### {option['name']}" + (" (recommended)" if option["name"] == design["recommended"] else ""),
+                  "", option["summary"], ""]
+        lines += [f"- **{key.replace('_', ' ').capitalize()}:** {value}" for key, value in option["tradeoffs"].items()]
+    if len(design["options"]) == 1:
+        lines += ["", f"Only one realistic option: {design['single_option_reason']}"]
+    lines += ["", "## Why this one", "", design["reason"], "", "## Shared interfaces", "", design["contracts"],
+              "", "## Files", ""] + [f"- `{path}`" for path in design["files"]]
+    lines += ["", "## Risks", ""] + ([f"- {risk}" for risk in design["risks"]] or ["None named"])
+    lines += ["", "## How it will be tested", "", design["test_approach"], "", "## Principal engineer review", ""]
+    triggers = "; ".join(REVIEW_TRIGGERS[trigger] for trigger in design["review_triggers"]) or "you asked for it"
+    if not review:
+        lines += ["Not run: nothing in the design called for it. You can ask for one."]
+    elif review["verdict"] == "PASS":
+        lines += [f"Passed. Reason for the review: {triggers}."]
+    else:
+        report = (r.dir / "design-review" / "report.md").read_text(encoding="utf-8")
+        lines += ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
+                  re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_design_ok(a):
+    r = Run()
+    problems = design_problems(load_design(r))
+    if not criteria(r):
+        problems.append("requirements.md has no acceptance criteria yet")
+    if problems:
+        raise Refused("design rejected:\n  - " + "\n  - ".join(problems))
+    state, last_review = r.s["design"], r.s["design"]["review"]
+    if last_review and last_review["verdict"] == "FAIL" and last_review["design"] == state["checked"]:
+        state["sent_back"] += 1
+    state["checked"] = r.design_hash()
+    r.save()
+    r.log("design_ok", design=state["checked"], triggers=load_design(r)["review_triggers"])
+    print(f"design accepted for approval: {state['checked']}")
+
+
+def cmd_design(a):
+    r = Run()
+    if not r.design_checked():
+        raise Refused("there is no checked design yet. Run `factory.py next`.")
+    page = design_page(r)
+    write_atomic(r.dir / "design.md", page)
+    print(page)
+    print(f"Also in {r.rel}/design.md")
+
+
+def cmd_request_review(a):
+    r = Run()
+    r.s["design"]["review_requested"] = True
+    r.save()
+    print(next_step(r))
+
+
+def record_design_review(r, verdict):
+    if not r.design_checked():
+        raise Refused("the design is not checked yet; factory-orchestrator runs `design-ok` first")
+    design = r.design_hash()
+    require_current_report(r, "design-review", "Design", design)
+    r.s["design"]["review"] = {"design": design, "verdict": verdict, "at": now()}
+    r.save()
+    r.log("verdict", who="design-review", verdict=verdict, design=design)
+    print(f"design review: {verdict} recorded for design {design}")
+
+
+def approve_design(r):
+    """Called by hooks only, on the user's own answer. Returns what to tell Claude."""
+    if not r.design_checked():
+        return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
+    if r.design_review_due():
+        return "The principal engineer has not reviewed this design yet, so it can't be approved. Run `factory.py next`."
+    r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
+    r.save()
+    r.log("design_approved", design=r.design_hash())
+    return f"The user approved design {r.design_hash()}. It is recorded. Run `factory.py next`."
+
+
 def cmd_plan_ok(a):
     r, errs = Run(), []
+    r.check_design_approved()
     acs, tasks, evals = criteria(r), r.tasks(), r.evals()
     if not acs:
         errs.append("requirements.md needs acceptance criteria written as `- AC1: ...`")
@@ -668,6 +821,7 @@ def cmd_wave(a):
     r = Run()
     if not r.s["plan_ok"]:
         raise Refused("the plan is not accepted yet")
+    r.check_design_approved()
     if r.in_progress():
         raise Refused("still in progress: " + ", ".join(t["id"] for t in r.in_progress()))
     picked, cap = [], profile().get("max_parallel_workers", 3)
@@ -709,6 +863,9 @@ def cmd_task_done(a):
 
 def cmd_record(a):
     r = Run()
+    if a.who == "design-review":
+        record_design_review(r, a.verdict)
+        return
     fp, rep = fingerprint(), r.dir / a.who
     if a.who == "memory":
         check_memory(r)
@@ -720,6 +877,7 @@ def cmd_record(a):
     r.check_frozen()
     require_current_report(r, a.who, "Code", fp)
     if a.verdict == "PASS":
+        r.check_design_approved()
         if a.who == "verifier":
             stray = r.unowned_changes()
             if stray:
@@ -848,6 +1006,10 @@ def close(r, phase, headline):
          f"- Code fingerprint: `{fingerprint()}`", "- " + (f"Branch: `{r.s['baseline']['branch']}`, nothing committed or pushed"
                   if has_git() else "This folder has no git. See the change with `python3 .factory/factory.py diff`"), "",
          "## Files changed", ""] + [f"- `{f}`" + (" (already changed before the run)" if f in r.s["dirty_at_start"] else "") for f in files]
+    if r.s["design"]["approved"]:
+        L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you" +
+              (f"; principal engineer review: {r.design_review()['verdict']}" if r.design_review() else "; not reviewed by the principal engineer")
+              + f". Details: {r.rel}/design.json"]
     L += ["", "## Checks", ""] + [f"- {c['name']}: {mark(c['pass'])}" for c in (r.s["checks"] or {}).get("results", [])]
     was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
     if was:
@@ -877,6 +1039,7 @@ def cmd_finish(a):
     r = Run()
     r.check_untouched()
     r.check_frozen()
+    r.check_design_approved()
     left = [t["id"] for t in r.tasks() if r.status(t["id"]) != "done"]
     if left or not r.s["plan_ok"]:
         raise Refused("tasks not finished: " + ", ".join(left))
@@ -906,6 +1069,24 @@ def cmd_abort(a):
         raise Refused(f"{e}\nIf the run's own files are damaged, close it with `abort --force --reason ...`.")
 
 
+def design_step(r):
+    """What is still needed before the user has approved the design, or None."""
+    state, folder = r.s["design"], r.rel
+    if r.design_approved():
+        return None
+    if not r.design_checked():
+        what = "revise" if (r.dir / "design.json").exists() else "write"
+        return f"launch factory-orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`"
+    if r.design_review_due():
+        return "launch factory-principal-engineer to review the design"
+    review = r.design_review()
+    if review and review["verdict"] == "FAIL" and not state["sent_back"]:
+        return (f"launch factory-orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
+    return ("run `python3 .factory/factory.py design`, show the user that page, then ask with AskUserQuestion, using exactly "
+            f"the question \"{approval_question(r)}\" and the options `Approve`, `Change it`, `Principal engineer review` "
+            "and `Stop`")
+
+
 def next_step(r):
     """The one thing the conductor should do now. Safe to call at any time."""
     s, d = r.s, r.rel
@@ -916,11 +1097,13 @@ def next_step(r):
         return head + f"collect the requirements and write {d}/requirements.md with criteria as `- AC1: ...`"
     if not s["baseline_checks"]:
         return head + "run `python3 .factory/factory.py checks --baseline`"
+    if design_step(r):
+        return head + design_step(r)
     if not s["plan_ok"]:
         if s["round"]:
             return head + (f"launch factory-orchestrator to add repair tasks to {d}/plan.json. Reason: "
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
-        return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json from {d}/requirements.md"
+        return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
     if r.in_progress():
         return head + ("workers own " + ", ".join(t["id"] for t in r.in_progress()) +
                        ". When a worker reports it finished, run `task-done <id>`; if it is blocked, `rework --reason ...`")
@@ -976,9 +1159,10 @@ SHIP = re.compile(
 GIT = re.compile(r"(?:^|[\s;&|()`\"'/{])git((?:\s+(?:-[Cc]\s+(?:\"[^\"]*\"|'[^']*'|\S+)|--?[\w-]+(?:=\S+)?))*)\s+([\w-]+)([^;&|\n)]*)")
 READ_VERBS = {"get", "list", "search", "fetch", "lookup", "read", "query", "find", "describe", "view", "resolve"}
 VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", "linear", "notion", "atlassian", "sentry"}
-STAGES = {"plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator", "record verifier": "factory-verifier",
+STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
+          "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
           "record judge": "factory-judge", "record memory": "factory-memory"}
-CONDUCTOR = {"start", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
+CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
 
 
 def mcp_reads(tool):
@@ -1063,6 +1247,8 @@ def judge_call(data, r):
             return "agents don't connect to databases directly during a factory run. Use the repo's own tests."
         for m in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", cmd):
             key = m.group(1) if m.group(1) != "record" else f"record {m.group(2)}"
+            if key == "hook":
+                return "hooks are called by Claude Code only; they carry the user's own answers."
             if key in STAGES and who != STAGES[key]:
                 return f"only {STAGES[key]} may run `factory.py {key}`. Launch that agent."
             if key in CONDUCTOR and who:
@@ -1076,6 +1262,9 @@ def judge_call(data, r):
             return "the factory's own files can't be changed during a run."
         return None
 
+    if tool == "AskUserQuestion":
+        return "only the user answers questions; leave `answers` out." if inp.get("answers") else None
+
     path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
     rel = rel_to_root(path, cwd) if path else ""
 
@@ -1083,7 +1272,7 @@ def judge_call(data, r):
         if CREDENTIAL_FILES.search(str(path)):
             return "stored database credentials are off limits."
         if who == "factory-worker" and rel is not None and (rel + "/").startswith(".factory/"):
-            if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|plan\.json|verifier/report[^/]*\.md))", rel)):
+            if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|design\.json|plan\.json|verifier/report[^/]*\.md))", rel)):
                 return "workers don't see the evals; read requirements.md, plan.json or the verifier report."
         return None
 
@@ -1104,7 +1293,12 @@ def judge_call(data, r):
         if who == "factory-memory":
             ok = rel == "CLAUDE.md" or (sub or "").startswith("memory/")
         elif who == "factory-orchestrator":
-            ok = sub in ("plan.json", "evals.json") or (sub or "").startswith("evals/")
+            ok = sub in ("design.json", "plan.json", "evals.json") or (sub or "").startswith("evals/")
+            if ok and sub != "design.json" and not r.design_approved():
+                return ("the user approves the design before the plan and evals are written. Finish design.json, "
+                        "run `design-ok` and report back.")
+        elif who == "factory-principal-engineer":
+            ok = (sub or "").startswith("design-review/")
         elif who in ("factory-verifier", "factory-judge"):
             ok = (sub or "").startswith(who.split("-")[1] + "/")
         elif who is None:
@@ -1129,6 +1323,22 @@ def hook_on_damaged_run(a, data, problem):
     raise Refused(f"{problem}\nTell the user. To close the run: `python3 .factory/factory.py abort --force --reason \"...\"`")
 
 
+def hook_user_answer(data, r):
+    """Record approval when the user picked `Approve` for the design as it is now."""
+    response = data.get("tool_response")
+    answers = response.get("answers") if isinstance(response, dict) else None
+    if isinstance(answers, dict) and answers.get(approval_question(r)) == "Approve":
+        return approve_design(r)
+    return None
+
+
+def hook_user_command(data, r):
+    """Act on what the user typed after /factory. Claude Code sends this only for commands a person enters."""
+    if (data.get("command_args") or "").strip() == "approve":
+        return approve_design(r) if r else "There is no active factory run to approve."
+    return None
+
+
 def cmd_hook(a):
     data = json.load(sys.stdin)
     try:
@@ -1137,6 +1347,11 @@ def cmd_hook(a):
         hook_on_damaged_run(a, data, e)
         return
     ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
+    if a.event == "command":
+        note = hook_user_command(data, r)
+        if note:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptExpansion", "additionalContext": "[factory] " + note}}))
+        return
     # Another session in the same repo is left alone.
     mine = bool(r) and (not r.s["session"] or r.s["session"] == data.get("session_id"))
     if not (ours or mine):
@@ -1146,6 +1361,10 @@ def cmd_hook(a):
         if why:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                      "permissionDecisionReason": "[factory] " + why}}))
+    elif a.event == "post" and mine and not ours:
+        note = hook_user_answer(data, r)
+        if note:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "[factory] " + note}}))
     elif a.event == "stop" and mine:
         busy = any(t.get("status") in ("running", "pending", "in_progress") for t in data.get("background_tasks") or [])
         if not r.s["waiting"] and not busy:
@@ -1153,7 +1372,8 @@ def cmd_hook(a):
                               "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input \"question\"` and ask."}))
     elif a.event == "subagent-stop" and r and not data.get("stop_hook_active"):
         who = data.get("agent_type", "")
-        need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok"),
+        need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
+                "factory-principal-engineer": (bool(r.design_review()), "record design-review PASS|FAIL"),
                 "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
                 "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
                 "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory")}
@@ -1183,12 +1403,15 @@ def main():
     add("checks", cmd_checks, "run the repo's own checks", (["--baseline"], {"action": "store_true"}),
         (["--accept-failing"], {"action": "store_true"}))
     add("diff", cmd_diff, "show every change against the baseline", (["--names"], {"action": "store_true"}))
+    add("design-ok", cmd_design_ok, "validate the design before review and approval")
+    add("design", cmd_design, "print the design for the user to approve")
+    add("request-review", cmd_request_review, "have the principal engineer review the design")
     add("plan-ok", cmd_plan_ok, "validate the plan and freeze the evals")
     add("amend-evals", cmd_amend, "correct a wrong eval, on the record", reason)
     add("wave", cmd_wave, "claim the next tasks that can run in parallel")
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
-    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["verifier", "judge", "memory"]}),
+    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "judge", "memory"]}),
         (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL"]}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
@@ -1196,10 +1419,10 @@ def main():
     add("finish", cmd_finish, "final gate and report")
     add("abort", cmd_abort, "stop the run, leave the code", reason,
         (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
-    add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "stop", "subagent-stop"]}))
+    add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "post", "command", "stop", "subagent-stop"]}))
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:
-        p.error("record verifier|judge needs PASS or FAIL")
+        p.error(f"record {a.who} needs PASS or FAIL")
     try:
         a.fn(a)
     except Refused as e:
