@@ -56,10 +56,13 @@ for event, arg, matcher, timeout in (
     ("PreToolUse", "pre", "^(Bash|PowerShell|Read|Grep|Glob|Edit|Write|NotebookEdit|AskUserQuestion)$|^mcp__", 20),
     ("PostToolUse", "post", "^AskUserQuestion$", 20),
     ("UserPromptExpansion", "command", "^factory$", 20),
+    ("UserPromptSubmit", "prompt", None, 20),
     ("Stop", "stop", None, 30),
     ("SubagentStop", "subagent-stop", "^factory-", 30)):
     keep = [g for g in hooks.get(event, []) if ".factory/factory.py" not in json.dumps(g)]
-    group = {"hooks": [{"type": "command", "command": run + arg, "timeout": timeout}]}
+    # This one runs on every message, so an engine that is older or broken must never stop the user from writing.
+    command = run.replace("exec ", "") + arg + " 2>/dev/null || exit 0" if arg == "prompt" else run + arg
+    group = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
     if matcher:
         group = {"matcher": matcher, **group}
     hooks[event] = keep + [group]

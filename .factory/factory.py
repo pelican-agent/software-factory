@@ -24,6 +24,7 @@ from pathlib import Path
 import flows
 import guard
 from adapters import tool
+from adapters.event import KINDS
 from flows import FlowProblem, stop_group
 from paths import ROOT, checkouts, overlap, owns
 from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
@@ -45,6 +46,9 @@ MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes s
               "push": "verified code is committed to a new branch and pushed"}
 TICKET = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+|https?://\S+")
 COMMANDS = ("setup", "approve", "skip-logs", "status", "resume", "abort")  # words after /factory that don't describe work
+# What a token costs compared with plain input, roughly the same for all models. New input is mostly
+# written to the cache, and a cached token is read again cheaply on every later call.
+RELATIVE_PRICE = {"new_input": 1.25, "reread": 0.1, "output": 5}
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
 TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
 # What makes a design worth a principal engineer's time before the user sees it.
@@ -239,6 +243,11 @@ class Run:
     def log(self, event, **kw):
         with open(self.dir / "events.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": now(), "event": event, **kw}) + "\n")
+
+    def events(self, *kinds):
+        path = self.dir / "events.jsonl"
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        return [event for event in events if event["event"] in kinds]
 
     def plan(self):
         plan = load(self.dir / "plan.json", {}) or {}
@@ -438,7 +447,8 @@ def tool_words():
 def tool_files():
     """The agents and the factory command as the coding tool wants them: path to text."""
     roles, models = read_roles(tool_words()), agent_models()
-    return dict([tool.agent_file(role, models[role.name]) for role in roles] + [tool.skill_file(read_skill(tool_words()))])
+    skills = skill_settings(roles)
+    return dict([tool.agent_file(role, models[role.name], skills.get(short_name(role.name), ())) for role in roles] + [tool.skill_file(read_skill(tool_words()))])
 
 
 def short_name(agent):
@@ -456,6 +466,21 @@ def model_settings(changes=None):
         if model and not (isinstance(model, str) and tool.accepts_model(model)):
             raise Refused(f"{model!r} is not a model name {tool.NAME} knows")
     return {name: model for name, model in settings.items() if model}
+
+
+def skill_settings(roles):
+    """Skills the user has installed and wants an agent to start with: agent to skill names."""
+    everything = (load(PROFILE) or {}).get("skills", {})
+    settings = everything.get(tool.KEY, {}) if isinstance(everything, dict) else None
+    agents = {short_name(role.name) for role in roles}
+    if not isinstance(settings, dict) or not all(
+            isinstance(names, list) and all(isinstance(name, str) and re.fullmatch(r"[\w-]+(?::[\w-]+)?", name) for name in names)
+            for names in settings.values()):
+        raise Refused(f'`skills` in .factory/profile.json must look like {{"{tool.KEY}": {{"worker": ["skill-name"]}}}}')
+    unknown = sorted(set(settings) - agents)
+    if unknown:
+        raise Refused(f"`skills` in .factory/profile.json names unknown agents: {', '.join(unknown)}. Use {', '.join(sorted(agents))}")
+    return settings
 
 
 def agent_models():
@@ -490,13 +515,48 @@ def cmd_models(a):
         print(f"{name:20} {models[role.name]:24} {source}")
 
 
+def usage_rows(r):
+    """Who used how many tokens in this run: the main session, then each agent that was launched."""
+    main = [tool.read_usage(path, dt.datetime.fromisoformat(r.s["started"])) for path in r.s.get("transcripts", []) if path]
+    main = [usage for usage in main if usage]
+    rows = [("your session", {kind: sum(usage[kind] for usage in main) for kind in main[0]} if main else None)]
+    launches = {event.get("id"): event for event in r.events("agent_done")}  # an agent that was sent back stops twice
+    return rows + [(short_name(event["agent"]), event.get("usage")) for event in launches.values()]
+
+
+def relative_cost(usage):
+    return sum(usage[kind] * price for kind, price in RELATIVE_PRICE.items())
+
+
+def usage_report(r):
+    rows = usage_rows(r)
+    known = [(name, usage) for name, usage in rows if usage]
+    if not known:
+        return []
+    total = sum(relative_cost(usage) for _, usage in known)
+    lines = ["", "## Tokens used", "", "| Who | Calls | Written | New to read | Read again | Share of cost |", "|---|---|---|---|---|---|"]
+    for name, usage in known:
+        lines.append(f"| {name} | {usage['calls']} | {usage['output']:,} | {usage['new_input']:,} | {usage['reread']:,} "
+                     f"| {100 * relative_cost(usage) / total:.0f}% |")
+    lines += ["", f"Together about {total / 1000:,.0f}k tokens, counted as plain input. The share is an estimate from usual price ratios."]
+    unknown = [name for name, usage in rows if not usage]
+    return lines + ([f"Not counted, because {tool.NAME} didn't say: {', '.join(unknown)}."] if unknown else [])
+
+
+def cmd_usage(a):
+    """Tokens of the active run, the last one, or the one named."""
+    runs = sorted(path.parent.name for path in RUNS.glob("*/state.json"))
+    if not runs:
+        raise Refused("no factory runs yet")
+    r = Run(a.run or active_id() or runs[-1])
+    print("\n".join([f"{r.id}: {r.s['title']}", *(usage_report(r) or ["", "nothing is known about this run's tokens"])]))
+
+
 def model_report(r):
     """Which model each agent really ran on, so that a silent downgrade doesn't stay silent."""
     used = {}
-    for line in (r.dir / "events.jsonl").read_text(encoding="utf-8").splitlines():
-        event = json.loads(line)
-        if event["event"] == "agent_done":
-            used.setdefault(event["agent"], {}).update(dict.fromkeys(event["models"]))
+    for event in r.events("agent_done"):
+        used.setdefault(event["agent"], {}).update(dict.fromkeys(event["models"]))
     lines = []
     for agent, models in used.items():
         wanted, name = r.s.get("models", {}).get(agent), short_name(agent)
@@ -710,7 +770,9 @@ def check_guarded(session):
         raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
                       "not trusted, the factory was attached after this session began, or `--session` is missing or wrong. "
                       "Tell the user to trust the folder and open a new session in it.")
+    proof = load(seen, {})
     seen.unlink()
+    return proof
 
 
 def choose_mode(asked, request):
@@ -803,7 +865,7 @@ def skip_logs(r):
     r.s["logs"]["skipped"], r.s["waiting"] = True, None
     r.save()
     r.log("logs_skipped")
-    return "The user chose to go on without the logs. The report will say they were not verified. Run `factory.py next`."
+    return "The user chose to go on without the logs. The report will say they were not verified.\n" + next_step(r)
 
 
 def logs_question(r):
@@ -922,7 +984,7 @@ def flow_report(r):
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
-    check_guarded(a.session)
+    proof = check_guarded(a.session)
     prof = profile()
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
@@ -956,7 +1018,7 @@ def cmd_start(a):
     (d / "rules-before.md").write_text(read_rules(), encoding="utf-8")
     save(d / "state.json", {
         "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(), "models": agent_models(),
-        "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
+        "transcripts": [proof.get("transcript")], "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
@@ -1005,6 +1067,8 @@ def cmd_checks(a):
     r.save()
     print(f"Code: {res['fingerprint']}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
+    if a.baseline:
+        print(next_step(r))
 
 
 def cmd_diff(a):
@@ -1180,7 +1244,7 @@ def approve_design(r, typed=False):
     version that was shown last.
     """
     if r.design_approved():
-        return "This design is already approved. Run `factory.py next`."
+        return "This design is already approved.\n" + next_step(r)
     if not r.design_checked():
         return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
     if r.design_review_due():
@@ -1191,7 +1255,7 @@ def approve_design(r, typed=False):
     r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
     r.save()
     r.log("design_approved", design=r.design_hash())
-    return f"The user approved design {r.design_hash()}. It is recorded. Run `factory.py next`."
+    return f"The user approved design {r.design_hash()}. It is recorded.\n{next_step(r)}"
 
 
 def cmd_plan_ok(a):
@@ -1270,6 +1334,7 @@ def cmd_plan_ok(a):
     r.save()
     r.log("plan_ok", tasks=ids)
     print(f"plan accepted: {len(tasks)} tasks, {len(evals)} evals")
+    claim_wave(r)
 
 
 def cmd_amend(a):
@@ -1288,14 +1353,8 @@ def cmd_amend(a):
     print("evals re-frozen; the change will be shown to the user in the report")
 
 
-def cmd_wave(a):
-    r = Run()
-    r.check_builds()
-    if not r.s["plan_ok"]:
-        raise Refused("the plan is not accepted yet")
-    r.check_design_approved()
-    if r.in_progress():
-        raise Refused("still in progress: " + ", ".join(t["id"] for t in r.in_progress()))
+def claim_wave(r):
+    """Mark the next tasks that can run in parallel as in progress. Returns them."""
     picked, cap = [], profile().get("max_parallel_workers", 3)
     for t in r.tasks():
         if r.status(t["id"]) != "todo" or len(picked) >= cap:
@@ -1305,15 +1364,23 @@ def cmd_wave(a):
         if any(overlap(t["files"], p["files"]) for p in picked):
             continue
         picked.append(t)
-    if not picked:
-        raise Refused("no task is ready")
     for t in picked:
         r.s["tasks"][t["id"]] = "in_progress"
-    r.save()
-    r.log("wave", tasks=[t["id"] for t in picked])
-    print("Launch one factory-worker per task, all in one message:")
-    for t in picked:
-        print(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})")
+    if picked:
+        r.save()
+        r.log("wave", tasks=[t["id"] for t in picked])
+    return picked
+
+
+def cmd_wave(a):
+    r = Run()
+    r.check_builds()
+    if not r.s["plan_ok"]:
+        raise Refused("the plan is not accepted yet")
+    r.check_design_approved()
+    if not r.in_progress() and not claim_wave(r):
+        raise Refused("no task is ready")
+    print(next_step(r))
 
 
 def cmd_task_done(a):
@@ -1330,6 +1397,8 @@ def cmd_task_done(a):
             print("Files changed that no task owns. The verifier can't pass the run until a repair task owns "
                   "or restores them: " + ", ".join(stray))
     r.save()
+    if not r.in_progress():
+        claim_wave(r)
     print(next_step(r))
 
 
@@ -1375,6 +1444,8 @@ def cmd_record(a):
     (rep / f"report-round{r.s['round']}.md").write_text(text)
     r.s["records"][a.who] = {"verdict": a.verdict, "fingerprint": fp, "round": r.s["round"], "at": now()}
     r.save()
+    if a.lesson:
+        r.log("lesson", who=a.who, text=a.lesson)
     r.log("verdict", who=a.who, verdict=a.verdict, round=r.s["round"])
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
 
@@ -1419,6 +1490,35 @@ def judge_gate(r, fp):
             bad.append(f"{ac} not marked met with evidence in grades.json")
     if bad:
         raise Refused("PASS refused:\n  - " + "\n  - ".join(bad))
+
+
+def went_wrong(r):
+    """What the memory agent could learn from, as the engine saw it. Empty after a clean run."""
+    reasons = []
+    if r.s["round"]:
+        reasons.append("repair rounds")
+    if r.s["amendments"]:
+        reasons.append("corrected evals")
+    if len(r.events("design_ok")) > 1:
+        reasons.append("a revised design")
+    if r.events("stray_files"):
+        reasons.append("changed files that no task owned")
+    if any(event["failed"] and not event.get("baseline") for event in r.events("checks", "evals", "flows")):
+        reasons.append("failed checks or evals")
+    if any(event["verdict"] == "FAIL" for event in r.events("verdict")):
+        reasons.append("a failed verdict")
+    if r.events("lesson"):
+        reasons.append("a lesson an agent reported")
+    return reasons
+
+
+def memory_recorded(r):
+    return (r.s["records"].get("memory") or {}).get("round") == r.s["round"]
+
+
+def memory_due(r):
+    """The memory agent runs once per round, and only when there is something to learn from."""
+    return bool(went_wrong(r)) and not memory_recorded(r)
 
 
 def check_memory(r):
@@ -1466,7 +1566,9 @@ def cmd_wait(a):
 def cmd_resume(a):
     r = Run()
     if a.session:
-        check_guarded(a.session)
+        transcript = check_guarded(a.session).get("transcript")
+        if transcript not in r.s.setdefault("transcripts", []):
+            r.s["transcripts"].append(transcript)
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
@@ -1475,7 +1577,7 @@ def cmd_resume(a):
     print(next_step(r))
 
 
-def report(r, headline):
+def report(r, headline, passed=False):
     files = changed_files()
     ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
     before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
@@ -1495,7 +1597,7 @@ def report(r, headline):
     if was:
         L += ["", "Already failing before the run: " + ", ".join(was)]
     L += flow_report(r)
-    L += model_report(r)
+    L += model_report(r) + usage_report(r)
     if r.mode == "read-only":
         return L + ["", "## Findings", "", f"In {r.rel}/verifier/report.md"]
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
@@ -1508,7 +1610,7 @@ def report(r, headline):
         L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
     before = rule_lines((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     new = [rule for rule in rule_lines(read_rules()) if rule not in before]
-    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None"])
+    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None. Nothing went wrong, so there was nothing to learn from." if passed and not memory_recorded(r) else "None"])
 
 
 def close(r, phase, lines):
@@ -1610,10 +1712,11 @@ def cmd_finish(a):
     if broken_checks(r):
         raise Refused("checks fail: " + ", ".join(broken_checks(r)))
     judge_gate(r, fingerprint())
-    if (r.s["records"].get("memory") or {}).get("round") != r.s["round"]:
-        raise Refused("factory-memory has not run for this round")
-    check_memory(r)
-    lines = report(r, "**Verified and judged. Ready for your review.**")
+    if memory_due(r):
+        raise Refused(f"factory-memory has not run for this round, and there was {', '.join(went_wrong(r))}")
+    if memory_recorded(r):
+        check_memory(r)
+    lines = report(r, "**Verified and judged. Ready for your review.**", passed=True)
     if r.mode in ("commit", "push"):
         lines += ["", "## Commit and push", ""] + ship(r, changed_files())
     close(r, "done", lines)
@@ -1692,8 +1795,9 @@ def next_step(r):
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
         return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
     if r.in_progress():
-        return head + ("workers own " + ", ".join(t["id"] for t in r.in_progress()) +
-                       ". When a worker reports it finished, run `task-done <id>`; if it is blocked, `rework --reason ...`")
+        tasks = "\n".join(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})" for t in r.in_progress())
+        return head + ("launch one factory-worker for each of these tasks that has none yet, all in one message. When one reports DONE, "
+                       f"run `task-done <id>`; if one is blocked, wait for the others, then `rework --reason ...`\n{tasks}")
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
         return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
@@ -1711,11 +1815,11 @@ def next_step(r):
         if rec["verdict"] == "FAIL":
             if not spent:
                 return head + "run `python3 .factory/factory.py rework`"
-            if (s["records"].get("memory") or {}).get("round") != s["round"]:
+            if memory_due(r):
                 return head + "repair rounds are used up. Launch factory-memory, then abort"
             return head + "run `python3 .factory/factory.py abort --reason \"...\"` and tell the user what still fails"
-    if (s["records"].get("memory") or {}).get("round") != s["round"]:
-        return head + "launch factory-memory"
+    if memory_due(r):
+        return head + f"launch factory-memory; there was {', '.join(went_wrong(r))}"
     return head + "run `python3 .factory/factory.py finish` and give the user its summary"
 
 
@@ -1794,7 +1898,7 @@ def unrecorded_result(agent, r):
         "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
         "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
         "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
-        "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory"),
+        "factory-memory": (memory_recorded(r), "record memory"),
     }.get(agent, (True, None))
     return None if recorded else command
 
@@ -1820,6 +1924,8 @@ def pass_to(folder, event_name, text):
     """Let the engine of another checkout answer, since it wrote the run state there."""
     done = subprocess.run([sys.executable, str(folder / ".factory/factory.py"), "hook", event_name], input=text, text=True,
                           capture_output=True, cwd=folder, env=dict(os.environ, FACTORY_HOOK_PASSED_ON="1"))
+    if event_name == "prompt" and done.returncode:  # an older engine there doesn't know this event
+        return
     sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)
     sys.exit(done.returncode)
@@ -1831,11 +1937,13 @@ def cmd_hook(a):
     folder = ROOT if os.environ.get("FACTORY_HOOK_PASSED_ON") else checkout_of(event)
     if folder != ROOT:
         pass_to(folder, a.event, text)
+        return
     if event.kind == "before_tool" and guard.forges_user_choice(event):
         print(tool.refuse_call(f"[factory] hooks are called by {tool.NAME} only; they carry the user's own choices."))
         return
     if event.kind == "before_tool" and guard.starts_run(event):
-        write_atomic(GUARDED / request_file(event.session).name, now())  # proof for `start` and `resume`
+        # proof for `start` and `resume`
+        save(GUARDED / request_file(event.session).name, {"at": now(), "transcript": event.transcript})
     try:
         r = Run() if active_id() else None
     except Refused as e:
@@ -1864,11 +1972,15 @@ def answer_hook(event, r):
     if event.kind == "after_question" and mine and not event.is_factory_agent:
         note = on_user_answer(event, r)
         return tool.add_note(event.kind, "[factory] " + note) if note else None
+    if event.kind == "turn_start" and mine and not event.is_factory_agent and not event.typed.startswith("/"):
+        # Saves the main session a call to ask for it.
+        return tool.add_note(event.kind, next_step(r) + "\nIf the user just wrote something else, act on that first.")
     if event.kind == "stop" and mine and not r.s["waiting"] and not event.busy:
         return tool.hold(next_step(r) + "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input "
                          "\"question\"` and ask.")
     if event.kind == "agent_stop" and r and event.is_factory_agent:
-        r.log("agent_done", agent=event.agent, models=event.models)  # not in state.json: several agents can stop at once
+        # Not in state.json, because several agents can stop at once.
+        r.log("agent_done", agent=event.agent, id=event.agent_id, models=event.models, usage=tool.read_usage(event.transcript))
     if event.kind == "agent_stop" and r and not event.held_before:
         command = unrecorded_result(event.agent, r)
         if command:
@@ -1897,6 +2009,7 @@ def main():
         (["name"], {"nargs": "?", "help": " or ".join(tool.RULES_FILES)}))
     add("models", cmd_models, "show the model of each agent, or change it",
         (["changes"], {"nargs": "*", "metavar": "NAME=MODEL", "help": "a tier or an agent; an empty model goes back to the default"}))
+    add("usage", cmd_usage, "show the tokens a run used", (["run"], {"nargs": "?", "help": "a run's id; default: the latest"}))
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
@@ -1916,7 +2029,8 @@ def main():
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
     add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
-        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}))
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}),
+        (["--lesson"], {"default": "", "help": "verifier and judge: a mistake that a rule for this repo could prevent"}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
@@ -1926,7 +2040,7 @@ def main():
     add("finish", cmd_finish, "final gate and report")
     add("abort", cmd_abort, "stop the run, leave the code", reason,
         (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
-    add("hook", cmd_hook, f"called by {tool.NAME}", (["event"], {"choices": ["pre", "post", "command", "stop", "subagent-stop"]}))
+    add("hook", cmd_hook, f"called by {tool.NAME}", (["event"], {"choices": list(KINDS)}))
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:
         p.error(f"record {a.who} needs PASS or FAIL")

@@ -22,6 +22,6 @@ Write `verifier/report.md` in the run folder:
 - Findings, worst first: file and line, what goes wrong, the input that shows it, severity (`blocker`, `major`, `minor`).
 - What you could not verify and why.
 
-Then run `python3 .factory/factory.py record verifier PASS` or `... FAIL`. FAIL for any blocker or major finding, or any unmet criterion. Minor findings alone pass, but list them. The engine refuses PASS while a check fails or a changed file belongs to no task; name such files in a FAIL so a repair task takes them on or restores them.
+Then run `python3 .factory/factory.py record verifier PASS` or `... FAIL`. FAIL for any blocker or major finding, or any unmet criterion. Minor findings alone pass, but list them. If a rule for this repo could have prevented a mistake you found, also a minor one, add `--lesson "<the mistake in one sentence>"`: after a clean run nobody else looks for lessons. The engine refuses PASS while a check fails or a changed file belongs to no task; name such files in a FAIL so a repair task takes them on or restores them.
 
 Don't soften a finding because a repair costs a round, and don't invent one to look thorough. Reply with the verdict and the findings, one line each.

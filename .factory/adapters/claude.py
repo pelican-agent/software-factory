@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Rahul Veer Singh
 """Claude Code: what its hooks send and expect back, and the files it loads."""
+import datetime as dt
 import json
 import os
 import re
@@ -26,7 +27,8 @@ MODELS = {"strongest": "opus", "session": "inherit", "light": "sonnet"}
 MODEL_NAME = re.compile(r"(?:opus|sonnet|haiku|fable)(?:\[1m\])?|inherit|[\w.:/-]*(?:claude|anthropic)[\w.:/-]*(?:\[1m\])?|arn:[\w.:/-]+")
 TOOLS = {"report": "tools: Read, Grep, Glob, Bash, Write", "edit": "tools: Read, Grep, Glob, Edit, Write, Bash",
          "connectors": "disallowedTools: Edit, NotebookEdit, Agent"}  # without `tools` an agent also gets the connectors
-HOOK_NAMES = {"before_tool": "PreToolUse", "after_question": "PostToolUse", "user_command": "UserPromptExpansion"}
+HOOK_NAMES = {"before_tool": "PreToolUse", "after_question": "PostToolUse", "user_command": "UserPromptExpansion",
+              "turn_start": "UserPromptSubmit"}
 
 
 def read_event(name, text):
@@ -51,32 +53,53 @@ def read_event(name, text):
         operation=tool_name.split("__")[-1] if action == "connector" else "",
         inputs=inputs,
         answers=answers if isinstance(answers, dict) else {},
-        typed=(data.get("command_args") or "").strip(),
+        typed=((data.get("prompt") if KINDS[name] == "turn_start" else data.get("command_args")) or "").strip(),
         busy=any(task.get("status") in ("running", "pending", "in_progress") for task in background),
         models=models_used(data) if KINDS[name] == "agent_stop" else (),
+        agent_id=data.get("agent_id"),
+        transcript=data.get("agent_transcript_path") if KINDS[name] == "agent_stop" else data.get("transcript_path"),
         held_before=bool(data.get("stop_hook_active")))
 
 
-def models_used(data):
-    """Every model in the agent's own transcript, plus the one newer versions name in the hook input.
+def model_messages(path, since=None):
+    """The model's messages in a transcript by id, from a moment on. One message can fill several lines.
 
-    The transcript's format isn't promised to stay, so anything unexpected in it counts as not known.
+    The format isn't promised to stay, so a line that looks different is skipped and never guessed at.
     """
-    models = [data.get("model")]
+    messages = {}
     try:
-        with open(os.path.expanduser(data.get("agent_transcript_path") or ""), encoding="utf-8", errors="replace") as transcript:
-            models += [model_in(line) for line in transcript if '"model"' in line and '"assistant"' in line]
+        with open(os.path.expanduser(path or ""), encoding="utf-8", errors="replace") as transcript:
+            for line in transcript:
+                if '"model"' not in line or '"assistant"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    if since and dt.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")) < since:
+                        continue
+                    messages[row["message"].get("id", len(messages))] = row["message"]
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
     except OSError:
         pass
-    # Claude Code marks messages it wrote itself, such as an error, with a name like <synthetic>.
-    return tuple(dict.fromkeys(model.partition("[")[0] for model in models if isinstance(model, str) and not model.startswith("<")))
+    # Claude Code marks messages it wrote itself, such as an error, with a model name like <synthetic>.
+    return [message for message in messages.values() if isinstance(message.get("model"), str) and not message["model"].startswith("<")]
 
 
-def model_in(transcript_line):
-    try:
-        return json.loads(transcript_line)["message"]["model"]
-    except (ValueError, KeyError, TypeError):
-        return None
+def models_used(data):
+    """Every model in the agent's own transcript, plus the one newer versions name in the hook input."""
+    models = [data["model"]] if data.get("model") else []
+    models += [message["model"] for message in model_messages(data.get("agent_transcript_path"))]
+    return tuple(dict.fromkeys(model.partition("[")[0] for model in models))
+
+
+def read_usage(path, since=None):
+    """Tokens by kind, or None when the transcript doesn't say."""
+    records = [message["usage"] for message in model_messages(path, since) if isinstance(message.get("usage"), dict)]
+
+    def total(*names):
+        return sum(record.get(name) or 0 for record in records for name in names)
+    return {"calls": len(records), "output": total("output_tokens"), "reread": total("cache_read_input_tokens"),
+            "new_input": total("input_tokens", "cache_creation_input_tokens")} if records else None
 
 
 def accepts_model(name):
@@ -115,10 +138,11 @@ def with_header(source, lines):
     return "\n".join(["---", note, *lines, "---", ""]) + source.body
 
 
-def agent_file(role, model):
+def agent_file(role, model, skills=()):
     header = role.header
     lines = [f"name: {role.name}", f"description: {header['description']}", TOOLS[header["access"]], f"model: {model}"]
     lines += [f"effort: {header['effort']}"] if "effort" in header else []
+    lines += [f"skills: [{', '.join(skills)}]"] if skills else []
     lines += ["permissionMode: acceptEdits"]
     lines += [f"color: {header['color']}"] if "color" in header else []
     return f"{FOLDER}/agents/{role.name}.md", with_header(role, lines)

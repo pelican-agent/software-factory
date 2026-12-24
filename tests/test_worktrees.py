@@ -76,6 +76,11 @@ class WorktreeSession(FactoryTest):
         self.assertFalse(self.allowed("Bash", command="ls"))
         self.assertTrue(self.allowed("Bash", session="someone else", command="ls"))
 
+    def test_older_engine_in_the_worktree_does_not_swallow_messages(self):
+        self.write(".factory/factory.py", "import sys; print('usage: ...'); sys.exit(2)")
+        done = self.hook("prompt", prompt="hello")
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+
     def test_deleted_worktree_does_no_harm(self):
         shutil.rmtree(self.repo)
         done = self.hook("pre", cwd=self.main, tool_name="Bash", tool_input={"command": "ls"})

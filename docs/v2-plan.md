@@ -1,6 +1,6 @@
 # Version 2.0: one factory, several coding agents
 
-Status: **in progress**, steps 1 to 3a are built. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
+Status: **in progress**, steps 1 to 3a are built, and 3b in part. Work happens on `feature/v2.0` and reaches `main` only when 2.0 is ready.
 
 ## Goal
 
@@ -141,6 +141,31 @@ All output together was 27% of the cost. Of the text written, 52% was designs, p
 | **Start runs in a new session,** not at the end of a long one. Advice in the docs. | Large when the session is long | None |
 | **Compact JSON** in the files agents exchange | About 12% of those files, well under 1% of the cost | None |
 
+### What is built, and what it saves
+
+Checked against the first real run (1,082k tokens, counted as plain input). These are calculations on recorded calls, not new runs.
+
+| Change | Saves on that run | State |
+|---|---|---|
+| Usage summary per run | nothing by itself | built; gives the same numbers as the analysis above |
+| Next step comes along with an agent's answer; waves start by themselves | 6% (5 of 30 calls). Less than the 10-12% expected, because launching an agent and waiting for it still takes two calls. | built and confirmed live; falls back to asking if the hook doesn't fire |
+| Don't read the engine's source | 36k tokens before the run, about 3% | built, an instruction only |
+| No memory agent after a clean run | about 9%, with the calls around it | built; verifier and judge can report a lesson |
+| Skills per agent | unknown | built, off by default |
+| Shorter reports, simplified English, compact JSON | about 5% expected | **waits for live runs**, because it changes what the judging agents write |
+
+Together about 15-18% was expected on a clean run like that one. A run with repairs saves less.
+
+**First live run of 2.0 (2026-12-24),** same project and request, both with a design review and no repairs: 705k tokens instead of 1,082k, 35% less.
+
+| Where | Less, as a share of the first run | Because of 2.0? |
+|---|---|---|
+| Main session: 22 calls instead of 30 | 12% | Mostly. The hook came with all 6 agents that reported back, and the session never asked for the next step. |
+| No memory agent | 7% | Yes |
+| The other agents: fewer calls each | 16% | **Not shown.** None was blocked by mistake this time, but the request was also a little simpler (amounts with two decimals instead of exact ones), and runs vary. |
+
+So about 19% can be put down to 2.0, close to the goal of 20%. It is one run against one run, so it shows that this works, not how much it saves on average. The checks were as thorough as before: the verifier broke the code in 6 ways, and all were caught.
+
 ### Ponytail and caveman
 
 Both are prompt files for coding agents. The numbers they advertise are their own.
@@ -209,7 +234,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | 2 | **One source for roles and the skill,** Claude files generated from it | Built: all 8 files have the same instructions and settings as before, and Claude Code loads them |
 | 3 | **Rules file setting and typed approval** | Built: tests cover both layouts, moving between them, and both ways to approve. Default installs are byte for byte the same. |
 | 3a | **Model tiers** in the role files and `profile.json` | Built: tests cover a weaker and an unknown model. Reading the model works on all 7 agents of the first real run. |
-| 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | At least 20% cheaper on the three test requests, with no loss in quality |
+| 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | Partly built, and one live run done. Open: shorter reports, and the comparison on three requests, at least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** (also: the engine's own messages still say `/factory`) | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |
 | 5 | **Installer and move from 1.x** | Updating a real 1.x project loses nothing; running it twice changes nothing |
 | 6 | **Trial and release** | A real run in each tool, in every mode; docs updated; `v2.0.0` tagged |
