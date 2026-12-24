@@ -42,7 +42,7 @@ MODE_MEANS = {"read-only": "nothing in the repo may change", "local": "changes s
               "commit": "verified code is committed to a new branch",
               "push": "verified code is committed to a new branch and pushed"}
 TICKET = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+|https?://\S+")
-COMMANDS = ("setup", "approve", "status", "resume", "abort")  # words after /factory that don't describe work
+COMMANDS = ("setup", "approve", "skip-logs", "status", "resume", "abort")  # words after /factory that don't describe work
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
 TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
 # What makes a design worth a principal engineer's time before the user sees it.
@@ -337,6 +337,29 @@ class Run:
         if failed and self.mode != "read-only":
             raise Refused("PASS refused, these personalised tests fail: " + ", ".join(failed))
 
+    def request_ids(self):
+        return {result["name"]: result["request_id"] for result in (self.s["flows"]["done"] or {}).get("results", [])}
+
+    def log_record(self):
+        """The log check, only if it was about the latest run of the flows on the current code."""
+        record = (self.s["logs"] or {}).get("record")
+        return record if record and record["request_ids"] == self.request_ids() and self.flow_results() else None
+
+    def logs_due(self):
+        """What is still needed for logs the user asked for: `check`, `ask`, or None."""
+        if not self.s["logs"] or self.s["logs"]["skipped"]:
+            return None
+        record = self.log_record()
+        if not record:
+            return "check"
+        return "ask" if record["verdict"] == "UNAVAILABLE" else None
+
+    def check_logs(self):
+        if self.logs_due():
+            raise Refused("the user asked for a log check and it is not settled. Run `factory.py next`.")
+        if self.mode != "read-only" and (self.log_record() or {}).get("verdict") == "FAIL":
+            raise Refused("PASS refused, the log check failed")
+
     def check_evals_frozen(self):
         if self.s.get("evals_hash") and self.evals_hash() != self.s["evals_hash"]:
             raise Refused("the evals changed after they were frozen. If an eval is wrong, "
@@ -608,6 +631,62 @@ def choose_flows(names, mode):
     return names
 
 
+def choose_logs(names):
+    """The requested flows whose logs can be checked. Refuses when that would check nothing."""
+    known = flows.load_flows(FLOWS) if names else {}
+    with_logs = [name for name in names if known[name].get("logs")]
+    if not with_logs:
+        raise Refused("a log check follows personalised tests, so it needs `--flows` with a flow that has `logs`. "
+                      + (f"None of {', '.join(names)} has it; `/factory setup` can add it." if names else ""))
+    return with_logs
+
+
+def record_logs(r, verdict):
+    results = r.flow_results()
+    if not r.s["logs"]:
+        raise Refused("the user did not ask for a log check in this run")
+    if not results:
+        raise Refused("the personalised tests have not run on the current code, so there are no logs to check yet")
+    require_current_report(r, "log-check", "Code", fingerprint())
+    found = {entry.get("name"): entry for entry in load_records(r.dir / "log-check" / "result.json", "flows")}
+    problems = []
+    for name in r.s["logs"]["names"] if verdict == "PASS" else []:
+        entry = found.get(name, {})
+        lines = [line for line in entry.get("lines") or [] if isinstance(line, str)]
+        logs = flows.load_flows(FLOWS)[name]["logs"]
+        problems += [f"{name}: {problem}" for problem in flows.missing_from_logs(logs, r.request_ids()[name], lines)]
+    if problems:
+        raise Refused("PASS refused:\n  - " + "\n  - ".join(problems))
+    r.s["logs"]["record"] = {"verdict": verdict, "request_ids": r.request_ids(), "at": now()}
+    r.save()
+    r.log("verdict", who="logs", verdict=verdict)
+    print(f"logs: {verdict} recorded")
+
+
+def skip_logs(r):
+    """Called by hooks only, on the user's own choice. Returns what to tell Claude."""
+    if r.logs_due() != "ask":
+        return "There is no unavailable log check to skip."
+    r.s["logs"]["skipped"], r.s["waiting"] = True, None
+    r.save()
+    r.log("logs_skipped")
+    return "The user chose to go on without the logs. The report will say they were not verified. Run `factory.py next`."
+
+
+def logs_question(r):
+    return f"The logs can't be checked. Go on without them? [run {r.id}]"
+
+
+def log_report(r):
+    if not r.s.get("logs"):
+        return []
+    record = r.log_record()
+    verdict = "NOT VERIFIED, logs were unavailable and you chose to go on" if r.s["logs"]["skipped"] else (
+        "NOT VERIFIED" if not record or record["verdict"] == "UNAVAILABLE" else record["verdict"].lower() if record["verdict"] == "PASS"
+        else "FAIL")
+    return ["", f"Logs of {', '.join(r.s['logs']['names'])}: {verdict}. Looked up by an agent; the lines are in {r.rel}/log-check/"]
+
+
 def flow_section():
     """The part of CLAUDE.md that remembers the flows. It names databases by label only, since the file is shared."""
     lines = []
@@ -705,7 +784,7 @@ def flow_report(r):
         lines.append(f"- {name}: " + ("not run" if not result else "pass" if result["pass"] else f"FAIL, {result['problem']}"))
         if result and not result["tests_this_code"]:
             lines.append(f"  - Ran against the service already running at {result['base_url']}. It does not prove this change works.")
-    return lines
+    return lines + log_report(r)
 
 
 def cmd_start(a):
@@ -719,6 +798,7 @@ def cmd_start(a):
         raise Refused(f"--{mode} needs a git repository. Tell the user, or start with `--mode local`.")
     remote = push_remote() if mode == "push" else None
     flow_names = choose_flows([*request.get("flows", []), *a.flows.split(",")] if a.flows else request.get("flows", []), mode)
+    log_names = choose_logs(flow_names) if a.logs or request.get("logs") else []
     if mode != "read-only":
         try:
             sync_flow_section()
@@ -738,7 +818,7 @@ def cmd_start(a):
     slug = re.sub(r"[^a-z0-9]+", "-", a.title.lower()).strip("-")[:40] or "run"
     rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + slug
     d = RUNS / rid
-    for sub in ("design-review", "evals", "verifier", "judge", "memory", "logs"):
+    for sub in ("design-review", "evals", "verifier", "log-check", "judge", "memory", "logs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     (d / "CLAUDE.md.before").write_text(CLAUDE_MD.read_text() if CLAUDE_MD.exists() else "")
     save(d / "state.json", {
@@ -747,6 +827,7 @@ def cmd_start(a):
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
+        "logs": {"names": log_names, "record": None, "skipped": False} if log_names else None,
         "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
     write_atomic(d / "session", a.session or "")
@@ -1110,6 +1191,9 @@ def cmd_record(a):
     if a.who == "design-review":
         record_design_review(r, a.verdict)
         return
+    if a.who == "logs":
+        record_logs(r, a.verdict)
+        return
     fp, rep = fingerprint(), r.dir / a.who
     if a.who == "memory":
         check_memory(r)
@@ -1164,6 +1248,7 @@ def judge_gate(r, fp):
     if not v or v["verdict"] != "PASS":
         raise Refused("the verifier has not passed the current code")
     r.check_flows()
+    r.check_logs()
     ev = r.s["evals"]
     if not ev or ev["fingerprint"] != fp:
         raise Refused("run `factory.py run-evals` on the current code first")
@@ -1217,6 +1302,8 @@ def cmd_rework(a):
     r = Run()
     r.check_builds()
     failed = [w for w in ("verifier", "judge") if (r.record(w) or {}).get("verdict") == "FAIL"]
+    if (r.log_record() or {}).get("verdict") == "FAIL":
+        failed.append("log-checker")
     if not failed and not a.reason:
         raise Refused("nothing has failed on the current code; pass --reason if a worker is blocked")
     if r.s["round"] >= r.s["max_rounds"]:
@@ -1371,6 +1458,7 @@ def cmd_finish(a):
         r.check_unchanged()
         if not r.record("verifier"):
             raise Refused("factory-verifier has not recorded its report yet")
+        r.check_logs()
         close(r, "done", report(r, "**Read-only run finished. Nothing in the repo changed.**"))
         return
     r.check_design_approved()
@@ -1407,6 +1495,13 @@ def cmd_abort(a):
         raise Refused(f"{e}\nIf the run's own files are damaged, close it with `abort --force --reason ...`.")
 
 
+def log_step(r):
+    if r.logs_due() == "check":
+        return "launch factory-log-checker, because the user asked for the logs"
+    return (f"the logs are unavailable, see {r.rel}/log-check/report.md. Tell the user why, then ask with AskUserQuestion, using "
+            f"exactly the question \"{logs_question(r)}\" and the options `Go on without logs`, `Try again` and `Stop`")
+
+
 def design_step(r):
     """What is still needed before the user has approved the design, or None."""
     state, folder = r.s["design"], r.rel
@@ -1439,6 +1534,8 @@ def next_step(r):
     if r.mode == "read-only":
         if not r.record("verifier"):
             return head + "launch factory-verifier for a read-only run" + flows_due
+        if r.logs_due():
+            return head + log_step(r)
         return head + "run `python3 .factory/factory.py finish` and give the user the findings"
     if design_step(r):
         return head + design_step(r)
@@ -1453,8 +1550,15 @@ def next_step(r):
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
         return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
-    for who in ("verifier", "judge"):
-        rec = r.record(who)
+    for who in ("verifier", "logs", "judge"):
+        if who == "logs":
+            if r.logs_due():
+                return head + log_step(r)
+            rec = r.log_record()
+            if not rec:
+                continue
+        else:
+            rec = r.record(who)
         if not rec:
             return head + f"launch factory-{who}" + (flows_due if who == "verifier" else "")
         if rec["verdict"] == "FAIL":
@@ -1504,7 +1608,7 @@ READ_VERBS = {"get", "list", "search", "fetch", "lookup", "read", "query", "find
 VENDORS = {"jsm", "jira", "confluence", "github", "gitlab", "slack", "grafana", "linear", "notion", "atlassian", "sentry"}
 STAGES = {"design-ok": "factory-orchestrator", "plan-ok": "factory-orchestrator", "amend-evals": "factory-orchestrator",
           "record design-review": "factory-principal-engineer", "record verifier": "factory-verifier",
-          "run-flows": "factory-verifier", "record judge": "factory-judge", "record memory": "factory-memory"}
+          "run-flows": "factory-verifier", "record logs": "factory-log-checker", "record judge": "factory-judge", "record memory": "factory-memory"}
 CONDUCTOR = {"start", "request-review", "wave", "task-done", "rework", "needs-input", "resume", "finish", "abort", "init"}
 
 
@@ -1639,6 +1743,8 @@ def judge_call(data, r):
             if ok and sub != "design.json" and not r.design_approved():
                 return ("the user approves the design before the plan and evals are written. Finish design.json, "
                         "run `design-ok` and report back.")
+        elif who == "factory-log-checker":
+            ok = (sub or "").startswith("log-check/")
         elif who == "factory-principal-engineer":
             ok = (sub or "").startswith("design-review/")
         elif who in ("factory-verifier", "factory-judge"):
@@ -1666,11 +1772,13 @@ def hook_on_damaged_run(a, data, problem):
 
 
 def hook_user_answer(data, r):
-    """Record approval when the user picked `Approve` for the design as it is now."""
+    """Record what the user picked, when the question is exactly one the engine asked for."""
     response = data.get("tool_response")
     answers = response.get("answers") if isinstance(response, dict) else None
     if isinstance(answers, dict) and answers.get(approval_question(r)) == "Approve":
         return approve_design(r)
+    if isinstance(answers, dict) and answers.get(logs_question(r)) == "Go on without logs":
+        return skip_logs(r)
     return None
 
 
@@ -1679,6 +1787,8 @@ def hook_user_command(data, r):
     text = (data.get("command_args") or "").strip()
     if text == "approve":
         return approve_design(r) if r else "There is no active factory run to approve."
+    if text == "skip-logs":
+        return skip_logs(r) if r else "There is no active factory run."
     if not text or text.split()[0] in COMMANDS:
         return None
     request = parse_request(text)
@@ -1686,6 +1796,8 @@ def hook_user_command(data, r):
     note = f"The user chose mode `{request['mode']}`: {MODE_MEANS[request['mode']]}. `start` applies it."
     if request["flows"]:
         note += f" Personalised tests asked for: {', '.join(request['flows'])}."
+    if request["logs"]:
+        note += " A log check was asked for."
     if request["ignored"]:
         note += (f" {', '.join(request['ignored'])} appears inside the request, so it was read as part of the work. "
                  "If the user may have meant it as an option, tell them options go before the request.")
@@ -1746,6 +1858,7 @@ def cmd_hook(a):
         who = data.get("agent_type", "")
         need = {"factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
                 "factory-principal-engineer": (bool(r.design_review()), "record design-review PASS|FAIL"),
+                "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
                 "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
                 "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
                 "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory")}
@@ -1771,7 +1884,8 @@ def main():
     add("start", cmd_start, "start a run", (["title"], {}), (["--session"], {"default": ""}),
         (["--allow-dirty"], {"action": "store_true"}),
         (["--mode"], {"choices": MODES, "help": "go less far than the user's typed option allows"}),
-        (["--flows"], {"default": "", "help": "personalised tests the user asked for: names with commas, or all"}))
+        (["--flows"], {"default": "", "help": "personalised tests the user asked for: names with commas, or all"}),
+        (["--logs"], {"action": "store_true", "help": "the user asked to check the logs of those tests"}))
     add("next", cmd_next, "print the next step")
     add("status", cmd_status, "show the run and its tasks")
     add("checks", cmd_checks, "run the repo's own checks", (["--baseline"], {"action": "store_true"}),
@@ -1785,8 +1899,8 @@ def main():
     add("wave", cmd_wave, "claim the next tasks that can run in parallel")
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
-    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "judge", "memory"]}),
-        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL"]}))
+    add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
@@ -1800,6 +1914,8 @@ def main():
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:
         p.error(f"record {a.who} needs PASS or FAIL")
+    if a.cmd == "record" and a.verdict == "UNAVAILABLE" and a.who != "logs":
+        p.error("only logs can be UNAVAILABLE")
     try:
         a.fn(a)
     except (Refused, FlowProblem) as e:

@@ -65,7 +65,7 @@ def flow_problems(flow, file_name):
         problems.append("needs a one-line `description`")
     if not isinstance(flow.get("writes"), bool):
         problems.append("`writes` must be true or false: does running it change data?")
-    problems += service_problems(flow)
+    problems += service_problems(flow) + log_problems(flow.get("logs"))
     steps = flow.get("steps")
     if not isinstance(steps, list) or not steps or not all(isinstance(step, dict) for step in steps):
         return problems + ["needs `steps`, a list of http and db steps"]
@@ -88,6 +88,17 @@ def service_problems(flow):
     if base.hostname not in LOCAL_HOSTS and flow.get("environment") not in ("dev", "staging"):
         problems.append("`base_url` is not on this machine, so `environment` must say dev or staging. Production is not allowed")
     return problems
+
+
+def log_problems(logs):
+    if logs is None:
+        return []
+    if not isinstance(logs, dict) or "{request_id}" not in str(logs.get("query")):
+        return ["`logs` needs a `query` that contains {request_id}, so that only this run's lines are found"]
+    texts = [logs.get("expect"), logs.get("reject", [])]
+    if not all(isinstance(group, list) and all(isinstance(text, str) and text for text in group) for group in texts):
+        return ["`logs` needs `expect`, a list of texts that must appear, and may have `reject`, a list that must not"]
+    return []
 
 
 def step_problems(step, flow):
@@ -194,6 +205,16 @@ def as_psql_text(value):
     if isinstance(value, bool):
         return "t" if value else "f"
     return value if isinstance(value, str) else json.dumps(value)
+
+
+# ---------------------------------------------------------------- logs
+
+def missing_from_logs(logs, request_id, lines):
+    """What keeps these log lines from proving the flow, as a list of reasons."""
+    if not any(request_id in line for line in lines):
+        return [f"no line carries the request id {request_id}"]
+    return ([f"{text!r} was not logged" for text in logs["expect"] if not any(text in line for line in lines)]
+            + [f"{text!r} was logged" for text in logs.get("reject", []) if any(text in line for line in lines)])
 
 
 # ---------------------------------------------------------------- http

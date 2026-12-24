@@ -6,6 +6,7 @@ In a Claude Code session on this folder:
     /factory PROJ-123
     /factory --read-only | --commit | --push <request>     default: leave changes uncommitted
     /factory --flows create-order <request>                also run these personalised tests
+    /factory --flows create-order --logs <request>         and look up their logs in Grafana
     /factory add a --json flag to the export command
     /factory approve               approve the design by typing instead of clicking
     /factory status | resume | abort
@@ -21,6 +22,7 @@ It asks its questions and shows you the design to approve, then runs alone and l
 | Tasks and evals | `factory-orchestrator` | `plan.json`, `evals.json`, `evals/` |
 | Code | `factory-worker`, up to 3 at once | the working tree |
 | Checks and end-to-end | `factory-verifier` | `verifier/report.md` |
+| Logs, only if you asked | `factory-log-checker` | `log-check/` |
 | Grade | `factory-judge` | `judge/report.md`, `judge/grades.json` |
 | Lessons | `factory-memory` | rules in `CLAUDE.md` |
 
@@ -75,6 +77,12 @@ Databases are named here and described in `.factory/local.json`, which git ignor
 ```
 
 The password comes from the matching line in `~/.pgpass`, which must be `chmod 600`. Queries run in a read-only transaction; a database user with read-only rights is still the safer choice.
+
+For log checks with `--logs`, add what to look for. The service has to write the request id to its log:
+
+```json
+"logs": {"query": "{app=\"orders\"} |= `{request_id}`", "expect": ["order created"], "reject": ["ERROR"]}
+```
 
     python3 .factory/factory.py flow list | databases | sync
     python3 .factory/factory.py flow run create-order

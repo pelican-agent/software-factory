@@ -13,7 +13,7 @@ You are the conductor. You collect the requirements, launch the agents, and pass
 
 `python3 .factory/factory.py next` always prints the one thing to do next. After every step, run it and do what it says, until it tells you to finish. This also holds after context is compacted: when unsure, run `next`.
 
-If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "${CLAUDE_SESSION_ID}"` and carry on. If it is `approve`, a hook has recorded the user's approval of the design: run `resume` as above and carry on. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
+If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "${CLAUDE_SESSION_ID}"` and carry on. If it is `approve`, a hook has recorded the user's approval of the design: run `resume` as above and carry on. If it is `skip-logs`, a hook has recorded that the user goes on without the logs: also `resume`. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
 
 ## Modes
 
@@ -27,6 +27,8 @@ If the request is `setup`, do only the Setup section below. If it is `status`, r
 A hook records the option as the user typed it, and `start` applies it. If the user asks in plain words for a read-only run, add `--mode read-only` to `start`. You can't raise the mode: if they ask in plain words for a commit or push, tell them to type the option. The options are not part of the work, so leave them out of the requirements.
 
 **Personalised tests** run only when the user asks: `--flows create-order` or `--flows all`, or plain words such as "and test the order flow", for which you add `--flows <names>` to `start`. If they didn't ask, don't suggest or run them; the report says they exist. If a name is unclear, `python3 .factory/factory.py flow list` shows them.
+
+**Logs** are checked only when the user asks: `--logs`, or plain words such as "check the logs too", for which you add `--logs` to `start`. Asking for a flow is not asking for its logs, and a connected Grafana is no reason to look. It needs a flow with a `logs` part.
 
 ## Setup
 
@@ -55,6 +57,7 @@ Only when the user wants them. The code tells you routes and tables; the user te
 
    Suggest a user with read-only rights. Flows refuse `prod`.
 3. Write each flow to `.factory/flows/<name>.json`. The format is in `.factory/README.md`. Leave hosts and users of databases out of it: the file is meant to be committed.
+   Add `logs` only if the user wants log checks for that flow: ask which query finds the service's logs and which texts must or must not appear. The service has to log the request id.
 4. Show the user each flow and ask whether it is right. Say plainly which ones change data, and where.
 5. Run `python3 .factory/factory.py flow sync`. It checks the files and lists the flows in `CLAUDE.md`, so later sessions know them. Then offer to run them once with `flow run all`; run them only on a yes.
 
@@ -108,6 +111,7 @@ Run `next`, do it, repeat. When launching an agent, give it the run folder path 
 
 - **Orchestrator:** the run folder, and whether `next` wants the design or the plan. In a repair round also the failure reason and the report paths.
 - **Workers:** one agent per task that `wave` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
+- **Log checker:** the run folder. If it records `UNAVAILABLE`, `next` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort. If you can't ask with AskUserQuestion, run `needs-input "type /factory skip-logs to go on without the logs"`.
 - **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one.
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
 - Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.

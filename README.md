@@ -33,7 +33,7 @@ Open that repo in Claude Code:
 | `/factory --commit add a --json flag` | Verified changes, committed to a new `factory/...` branch |
 | `/factory --push add a --json flag` | The same, and pushes that branch |
 
-Add `--flows create-order` or `--flows all` to also run your [personalised tests](#personalised-tests).
+Add `--flows create-order` or `--flows all` to also run your [personalised tests](#personalised-tests), and `--logs` to check their logs.
 
 Options go before the request. Type them each time; there is no setting to always push. `--commit` and `--push` need a clean working tree. Your own git hooks and signing apply. It never force-pushes, never pushes to an existing branch, and doesn't open pull requests, but prints the command.
 
@@ -61,6 +61,8 @@ A failed verdict opens a repair round, three at most. Then it stops and tells yo
 - **The engine runs them,** not an agent. Once asked for, they must pass on the final code before the run can finish.
 - **Passwords stay in `~/.pgpass`.** `psql` reads them; the factory never shows or stores them. Hosts and users stay in `.factory/local.json`, which git ignores. API tokens are named by environment variable.
 - **Database access is read-only,** one query at a time. Databases and services marked as production are refused. The API calls themselves can write, so point them at dev or staging.
+
+**Logs, also only when you ask:** add `--logs` to look up each flow's request in Grafana, if that connector is available in your session. Having Grafana connected never triggers it. If it can't be reached, you decide whether to go on, and the report says "not verified". An agent does the lookup, so this is weaker proof than the API and database checks.
 
 You need `psql`; other databases aren't supported yet. The format is in [.factory/README.md](.factory/README.md#personalised-tests).
 
