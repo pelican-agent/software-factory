@@ -3,6 +3,7 @@
 """A run says what it cost, and doesn't spend tokens where nothing is gained."""
 import datetime as dt
 import json
+import subprocess
 import unittest
 
 from support import SESSION, FactoryTest
@@ -69,6 +70,57 @@ class Usage(UsageTest):
 
     def test_without_any_run(self):
         self.refused("usage", because="no factory runs yet")
+
+
+class NextStepComesAlong(FactoryTest):
+    """Every call of the main session reads its whole conversation again, so it shouldn't have to ask what is next."""
+
+    def turn(self, prompt="<agent report>", session=SESSION, **data):
+        return self.hook("prompt", session=session, prompt=prompt, **data).stdout
+
+    def test_with_each_new_turn_of_the_runs_session(self):
+        self.assertEqual(self.turn(), "")
+        self.start()
+        self.assertIn("NEXT: run `python3 .factory/factory.py checks --baseline`", self.turn())
+        self.assertEqual(self.turn(session="another"), "")
+        self.assertEqual(self.turn("/factory approve"), "", "the command's own hook answers this")
+        self.assertEqual(self.hook("prompt", agent="factory-worker", prompt="x").stdout, "")
+
+    def test_with_every_step_of_a_run(self):
+        self.start()
+        self.assertIn("NEXT: launch factory-orchestrator", self.factory("checks", "--baseline"))
+        self.design()
+        self.assertIn("NEXT: launch factory-orchestrator to write", self.answer_design().stdout)
+        self.plan()
+        self.factory("plan-ok")
+        self.assertIn("NEXT: launch one factory-worker", self.turn())
+        self.assertIn("T1: app  (owns src/app.txt)", self.turn())
+        self.write("src/app.txt", "new\n")
+        self.assertIn("NEXT: launch factory-verifier", self.factory("task-done", "T1"))
+        self.assertNotIn("NEXT", self.factory("checks"), "agents run this one, and the next step is not theirs")
+
+    def test_next_wave_starts_by_itself(self):
+        self.start()
+        self.factory("checks", "--baseline")
+        self.approve()
+        self.plan()
+        tasks = json.loads((self.run_dir / "plan.json").read_text())["tasks"]
+        self.run_file("plan.json", {"tasks": tasks + [{**tasks[0], "id": "T2", "files": ["docs/a.md"], "depends_on": ["T1"]}]})
+        self.factory("plan-ok")
+        self.assertEqual(self.state()["tasks"], {"T1": "in_progress"})
+        out = self.factory("task-done", "T1")
+        self.assertIn("T2: app  (owns docs/a.md)", out)
+        self.assertNotIn("T1: app", out)
+        self.assertEqual(self.factory("wave"), out)
+
+    def test_nothing_here_can_stop_the_user_from_writing(self):
+        """An older engine doesn't know this event, and a hook that fails would swallow the message."""
+        command = json.loads((self.repo / ".claude/settings.json").read_text())["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        for engine in ("import sys; sys.exit(2)", "raise SystemExit('broken')", "syntax error("):
+            self.write(".factory/factory.py", engine)
+            done = subprocess.run(["sh", "-c", command], input="{}", text=True, capture_output=True, cwd=self.repo,
+                                  env={**self.env, "CLAUDE_PROJECT_DIR": str(self.repo)})
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""), engine)
 
 
 if __name__ == "__main__":

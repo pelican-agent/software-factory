@@ -6,9 +6,11 @@ from typing import NamedTuple, Optional
 # before_tool   an agent is about to use a tool
 # after_question  the user answered a question
 # user_command  the user typed the factory command
+# turn_start    the main session starts a turn: the user wrote something, or an agent reported back
 # stop          the main session wants to end its turn
 # agent_stop    a subagent wants to finish
-KINDS = {"pre": "before_tool", "post": "after_question", "command": "user_command", "stop": "stop", "subagent-stop": "agent_stop"}
+KINDS = {"pre": "before_tool", "post": "after_question", "command": "user_command", "prompt": "turn_start",
+         "stop": "stop", "subagent-stop": "agent_stop"}
 
 # shell, read, search, edit   work on this machine
 # connector                   a call to an outside service
@@ -31,7 +33,7 @@ class Event(NamedTuple):  # not a dataclass: importing those adds 20 ms to every
     operation: str = ""  # connector only: the call without the service it belongs to
     inputs: dict = {}
     answers: dict = {}  # after_question: question text to the user's choice
-    typed: str = ""  # user_command: what followed the command's name
+    typed: str = ""  # user_command: what followed the command's name; turn_start: the whole message
     busy: bool = False  # stop: agents are still working in the background
     models: tuple = ()  # agent_stop: every model the agent ran on, as far as the tool says
     agent_id: Optional[str] = None

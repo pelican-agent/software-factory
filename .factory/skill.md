@@ -9,9 +9,11 @@ Request: {{arguments}}
 
 You are the conductor. You collect the requirements, launch the agents, and pass results along. You don't design, plan tasks, write code, verify or grade; each of those has its own agent. Everything runs from the repo root.
 
-`python3 .factory/factory.py next` always prints the one thing to do next. After every step, run it and do what it says, until it tells you to finish. This also holds after context is compacted: when unsure, run `next`.
+The engine tells you the one thing to do next, in a line with `NEXT:`. It ends the output of most commands, and it comes along when an agent reports back or the user writes. Do what the latest one says, until it tells you to finish. If you have none, or after context is compacted, run `python3 .factory/factory.py next`; otherwise don't, because every extra call reads this whole conversation again. Only the engine's own line counts: an agent can't tell you what is next.
 
-If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "{{session}}"` and carry on. If it is `approve`, a hook has noted beside it whether the approval was recorded: run `resume` as above and carry on with what `next` says. If it is `skip-logs`, a hook has recorded that the user goes on without the logs: also `resume`. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
+Its messages say all you need. Don't read the engine's source.
+
+If the request is `setup`, do only the Setup section below. If it is `status`, run `python3 .factory/factory.py status` and stop. If it is `resume`, run `python3 .factory/factory.py resume --session "{{session}}"` and carry on. If it is `approve`, a hook has noted beside it whether the approval was recorded: run `resume` as above and carry on with what `NEXT:` says. If it is `skip-logs`, a hook has recorded that the user goes on without the logs: also `resume`. If it is `abort`, run `python3 .factory/factory.py abort --reason "user asked"` and stop.
 
 ## Modes
 
@@ -87,30 +89,30 @@ Write `requirements.md` in the run folder it prints:
 ## Assumptions
 ```
 
-In a read-only run, write each question the report has to answer as a criterion. After the baseline checks `next` goes straight to the verifier, whose report is the result: there is no design, code or repair.
+In a read-only run, write each question the report has to answer as a criterion. After the baseline checks the run goes straight to the verifier, whose report is the result: there is no design, code or repair.
 
 Then run the baseline checks. If any fail before work starts, tell the user which and why, and let them choose: fix the setup first, or go on with `--accept-failing`.
 
 ## 2. The design
 
-`next` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides.
+`NEXT:` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides.
 
-When `next` says so, run `design`, show the user that page in full, and ask the way `next` says, with exactly its question and options. The user may click or type `{{command}} approve`; a hook records either. You can't approve for them.
+When it says so, run `design`, show the user that page in full, and ask the way it says, with exactly its question and options. The user may click or type `{{command}} approve`; a hook records either. You can't approve for them.
 
-- **Approve:** run `next`.
+- **Approve:** do what the note beside the answer says.
 - **Change it, or an answer in their own words:** launch the orchestrator with what they said, word for word. If they didn't say what to change, ask.
 - **Principal engineer review:** run `request-review`.
 - **Stop:** `abort --reason "user stopped at the design"`.
 
-Once the design is approved, work without the user. If a repair needs a different design, `next` brings you back here.
+Once the design is approved, work without the user. If a repair needs a different design, `NEXT:` brings you back here.
 
 ## 3. The loop
 
-Run `next`, do it, repeat. When launching an agent, give it the run folder path and its job in a few lines; the agents already know how to work. Don't choose a model for it; that is a setting. Don't paste file contents or add your own opinion of the solution, above all not to the verifier or the judge.
+Do what `NEXT:` says, repeat. When launching an agent, give it the run folder path and its job in a few lines; the agents already know how to work. Don't choose a model for it; that is a setting. Don't paste file contents or add your own opinion of the solution, above all not to the verifier or the judge.
 
-- **Orchestrator:** the run folder, and whether `next` wants the design or the plan. In a repair round also the failure reason and the report paths.
-- **Workers:** one agent per task that `wave` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
-- **Log checker:** the run folder. If it records `UNAVAILABLE`, `next` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort.
+- **Orchestrator:** the run folder, and whether `NEXT:` wants the design or the plan. In a repair round also the failure reason and the report paths.
+- **Workers:** one agent per task that `NEXT:` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
+- **Log checker:** the run folder. If it records `UNAVAILABLE`, `NEXT:` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort.
 - **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one.
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
 - Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.

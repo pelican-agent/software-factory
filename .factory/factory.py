@@ -24,6 +24,7 @@ from pathlib import Path
 import flows
 import guard
 from adapters import tool
+from adapters.event import KINDS
 from flows import FlowProblem, stop_group
 from paths import ROOT, checkouts, overlap, owns
 from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
@@ -848,7 +849,7 @@ def skip_logs(r):
     r.s["logs"]["skipped"], r.s["waiting"] = True, None
     r.save()
     r.log("logs_skipped")
-    return "The user chose to go on without the logs. The report will say they were not verified. Run `factory.py next`."
+    return "The user chose to go on without the logs. The report will say they were not verified.\n" + next_step(r)
 
 
 def logs_question(r):
@@ -1050,6 +1051,8 @@ def cmd_checks(a):
     r.save()
     print(f"Code: {res['fingerprint']}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
+    if a.baseline:
+        print(next_step(r))
 
 
 def cmd_diff(a):
@@ -1225,7 +1228,7 @@ def approve_design(r, typed=False):
     version that was shown last.
     """
     if r.design_approved():
-        return "This design is already approved. Run `factory.py next`."
+        return "This design is already approved.\n" + next_step(r)
     if not r.design_checked():
         return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
     if r.design_review_due():
@@ -1236,7 +1239,7 @@ def approve_design(r, typed=False):
     r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
     r.save()
     r.log("design_approved", design=r.design_hash())
-    return f"The user approved design {r.design_hash()}. It is recorded. Run `factory.py next`."
+    return f"The user approved design {r.design_hash()}. It is recorded.\n{next_step(r)}"
 
 
 def cmd_plan_ok(a):
@@ -1315,6 +1318,7 @@ def cmd_plan_ok(a):
     r.save()
     r.log("plan_ok", tasks=ids)
     print(f"plan accepted: {len(tasks)} tasks, {len(evals)} evals")
+    claim_wave(r)
 
 
 def cmd_amend(a):
@@ -1333,14 +1337,8 @@ def cmd_amend(a):
     print("evals re-frozen; the change will be shown to the user in the report")
 
 
-def cmd_wave(a):
-    r = Run()
-    r.check_builds()
-    if not r.s["plan_ok"]:
-        raise Refused("the plan is not accepted yet")
-    r.check_design_approved()
-    if r.in_progress():
-        raise Refused("still in progress: " + ", ".join(t["id"] for t in r.in_progress()))
+def claim_wave(r):
+    """Mark the next tasks that can run in parallel as in progress. Returns them."""
     picked, cap = [], profile().get("max_parallel_workers", 3)
     for t in r.tasks():
         if r.status(t["id"]) != "todo" or len(picked) >= cap:
@@ -1350,15 +1348,23 @@ def cmd_wave(a):
         if any(overlap(t["files"], p["files"]) for p in picked):
             continue
         picked.append(t)
-    if not picked:
-        raise Refused("no task is ready")
     for t in picked:
         r.s["tasks"][t["id"]] = "in_progress"
-    r.save()
-    r.log("wave", tasks=[t["id"] for t in picked])
-    print("Launch one factory-worker per task, all in one message:")
-    for t in picked:
-        print(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})")
+    if picked:
+        r.save()
+        r.log("wave", tasks=[t["id"] for t in picked])
+    return picked
+
+
+def cmd_wave(a):
+    r = Run()
+    r.check_builds()
+    if not r.s["plan_ok"]:
+        raise Refused("the plan is not accepted yet")
+    r.check_design_approved()
+    if not r.in_progress() and not claim_wave(r):
+        raise Refused("no task is ready")
+    print(next_step(r))
 
 
 def cmd_task_done(a):
@@ -1375,6 +1381,8 @@ def cmd_task_done(a):
             print("Files changed that no task owns. The verifier can't pass the run until a repair task owns "
                   "or restores them: " + ", ".join(stray))
     r.save()
+    if not r.in_progress():
+        claim_wave(r)
     print(next_step(r))
 
 
@@ -1739,8 +1747,9 @@ def next_step(r):
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
         return head + f"launch factory-orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
     if r.in_progress():
-        return head + ("workers own " + ", ".join(t["id"] for t in r.in_progress()) +
-                       ". When a worker reports it finished, run `task-done <id>`; if it is blocked, `rework --reason ...`")
+        tasks = "\n".join(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})" for t in r.in_progress())
+        return head + ("launch one factory-worker for each of these tasks that has none yet, all in one message. When one reports DONE, "
+                       f"run `task-done <id>`; if one is blocked, wait for the others, then `rework --reason ...`\n{tasks}")
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
         return head + "run `python3 .factory/factory.py wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
@@ -1867,6 +1876,8 @@ def pass_to(folder, event_name, text):
     """Let the engine of another checkout answer, since it wrote the run state there."""
     done = subprocess.run([sys.executable, str(folder / ".factory/factory.py"), "hook", event_name], input=text, text=True,
                           capture_output=True, cwd=folder, env=dict(os.environ, FACTORY_HOOK_PASSED_ON="1"))
+    if event_name == "prompt" and done.returncode:  # an older engine there doesn't know this event
+        return
     sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)
     sys.exit(done.returncode)
@@ -1878,6 +1889,7 @@ def cmd_hook(a):
     folder = ROOT if os.environ.get("FACTORY_HOOK_PASSED_ON") else checkout_of(event)
     if folder != ROOT:
         pass_to(folder, a.event, text)
+        return
     if event.kind == "before_tool" and guard.forges_user_choice(event):
         print(tool.refuse_call(f"[factory] hooks are called by {tool.NAME} only; they carry the user's own choices."))
         return
@@ -1912,6 +1924,9 @@ def answer_hook(event, r):
     if event.kind == "after_question" and mine and not event.is_factory_agent:
         note = on_user_answer(event, r)
         return tool.add_note(event.kind, "[factory] " + note) if note else None
+    if event.kind == "turn_start" and mine and not event.is_factory_agent and not event.typed.startswith("/"):
+        # Saves the main session a call to ask for it.
+        return tool.add_note(event.kind, next_step(r) + "\nIf the user just wrote something else, act on that first.")
     if event.kind == "stop" and mine and not r.s["waiting"] and not event.busy:
         return tool.hold(next_step(r) + "\nIf only the user can unblock this, run `python3 .factory/factory.py needs-input "
                          "\"question\"` and ask.")
@@ -1976,7 +1991,7 @@ def main():
     add("finish", cmd_finish, "final gate and report")
     add("abort", cmd_abort, "stop the run, leave the code", reason,
         (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
-    add("hook", cmd_hook, f"called by {tool.NAME}", (["event"], {"choices": ["pre", "post", "command", "stop", "subagent-stop"]}))
+    add("hook", cmd_hook, f"called by {tool.NAME}", (["event"], {"choices": list(KINDS)}))
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:
         p.error(f"record {a.who} needs PASS or FAIL")

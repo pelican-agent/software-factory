@@ -27,7 +27,8 @@ MODELS = {"strongest": "opus", "session": "inherit", "light": "sonnet"}
 MODEL_NAME = re.compile(r"(?:opus|sonnet|haiku|fable)(?:\[1m\])?|inherit|[\w.:/-]*(?:claude|anthropic)[\w.:/-]*(?:\[1m\])?|arn:[\w.:/-]+")
 TOOLS = {"report": "tools: Read, Grep, Glob, Bash, Write", "edit": "tools: Read, Grep, Glob, Edit, Write, Bash",
          "connectors": "disallowedTools: Edit, NotebookEdit, Agent"}  # without `tools` an agent also gets the connectors
-HOOK_NAMES = {"before_tool": "PreToolUse", "after_question": "PostToolUse", "user_command": "UserPromptExpansion"}
+HOOK_NAMES = {"before_tool": "PreToolUse", "after_question": "PostToolUse", "user_command": "UserPromptExpansion",
+              "turn_start": "UserPromptSubmit"}
 
 
 def read_event(name, text):
@@ -52,7 +53,7 @@ def read_event(name, text):
         operation=tool_name.split("__")[-1] if action == "connector" else "",
         inputs=inputs,
         answers=answers if isinstance(answers, dict) else {},
-        typed=(data.get("command_args") or "").strip(),
+        typed=((data.get("prompt") if KINDS[name] == "turn_start" else data.get("command_args")) or "").strip(),
         busy=any(task.get("status") in ("running", "pending", "in_progress") for task in background),
         models=models_used(data) if KINDS[name] == "agent_stop" else (),
         agent_id=data.get("agent_id"),
