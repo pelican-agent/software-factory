@@ -168,8 +168,8 @@ About 72% of the trial's cost was reading, so this is the right place to look. B
 | | [Headroom] (Apache 2.0) | [context-mode] (source-available, not open source) |
 |---|---|---|
 | **How it works** | A local proxy between the coding tool and the model that compresses what is sent. The original can be fetched back. | Its own tools run commands in a sandbox and return only the relevant part |
-| **Claimed saving** | 15-20% for coding agents | Up to 99% of a single large output |
-| **Problem for us** | Every request passes through a third program. It may shorten the evidence the judge relies on. | Commands run through its tools bypass our shell guards. For that reason the factory refuses those tools during a run today. Needs Node 24. |
+| **Claimed saving** | 21-57% of input in its four agent examples, but "little on prose", which is most of what our agents read | Up to 99% of a single large output |
+| **Problem for us** | Every request passes through a third program. It may shorten the evidence the judge relies on. | Commands run through its tools bypass our shell guards. The factory refuses those tools during a run today, so with context-mode's hooks installed, agents could be sent to a tool they may not use. Needs Node 24. |
 
 **Recommendation:** build neither in. Fix the cause first: our own engine and prompts put too much into the context. Headroom works outside the factory, so anyone can try it; we test it with the method below and document the result. context-mode stays blocked during runs unless its commands can be checked by our guard.
 
