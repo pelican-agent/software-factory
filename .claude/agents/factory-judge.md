@@ -20,11 +20,12 @@ Write `judge/grades.json` in the run folder:
 
 ```json
 {
+  "code": "<the `Code:` value run-evals printed>",
   "requirements": [{"id": "AC1", "met": true, "evidence": "what you ran or read"}],
   "rubric": [{"id": "E5", "pass": true, "evidence": "..."}]
 }
 ```
 
-and `judge/report.md`: the verdict, a short reason, and for a FAIL what is missing with the eval or criterion id. If an eval contradicts the requirements, say so under `Eval defect`, with proof; you can't change it yourself.
+and `judge/report.md`: that `Code: <value>` on its own line, the verdict, a short reason, and for a FAIL what is missing with the eval or criterion id. If an eval contradicts the requirements, say so under `Eval defect`, with proof; you can't change it yourself.
 
-Then run `python3 .factory/factory.py record judge PASS` or `... FAIL`. The engine refuses PASS unless every eval passes on the current code and every criterion has evidence. Reply with the verdict and the reasons.
+Then run `python3 .factory/factory.py record judge PASS` or `... FAIL`. The engine refuses PASS unless every eval passes on the current code, every criterion has evidence, and the report and grades name the current code. Reply with the verdict and the reasons.

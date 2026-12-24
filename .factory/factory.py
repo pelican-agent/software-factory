@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,9 +60,49 @@ def load(path, default=None):
         raise Refused(f"{path} is not valid JSON: {e}")
 
 
+def write_atomic(path, text):
+    """A crash or a parallel reader sees the old file or the new one, never half of it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
 def save(path, data):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_atomic(path, json.dumps(data, indent=2) + "\n")
+
+
+def load_records(path, key):
+    """The list under `key`, checked to hold objects, so a malformed file is refused and not a crash."""
+    data = load(path, {})
+    records = data.get(key, []) if isinstance(data, dict) else None
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise Refused(f'{path} must look like {{"{key}": [{{...}}, ...]}}')
+    for record in records:
+        if not isinstance(record.get("id", ""), str):
+            raise Refused(f"{path}: `id` {record['id']!r} must be a string")
+        for field in ("files", "covers", "depends_on"):
+            value = record.get(field, [])
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise Refused(f"{path}: `{field}` of {record.get('id')} must be a list of strings")
+        if not isinstance(record.get("timeout", 1), (int, float)):
+            raise Refused(f"{path}: `timeout` of {record.get('id')} must be a number of seconds")
+    return records
+
+
+def digest(*paths):
+    """Hash of file contents; a missing file counts as such."""
+    h = hashlib.sha256()
+    for path in map(Path, paths):
+        h.update(path.name.encode() + b"\0" + (path.read_bytes() if path.exists() else b"missing") + b"\0")
+    return h.hexdigest()
 
 
 def has_git():
@@ -113,19 +154,21 @@ def changed_files():
     return sorted(f for f in out if f and not excluded(f) and not owns(skip, f))
 
 
+def file_state(rel):
+    """What a file is right now: link target, or executable bit and content, or gone."""
+    p = ROOT / rel
+    if p.is_symlink():
+        return "L" + os.readlink(p)
+    if p.is_file():
+        return ("X" if os.access(p, os.X_OK) else "F") + hashlib.sha256(p.read_bytes()).hexdigest()
+    return "D"
+
+
 def fingerprint():
     """Hash of every change against HEAD. Any later edit changes it."""
     h = hashlib.sha256(git("rev-parse", "HEAD"))
     for rel in changed_files():
-        p = ROOT / rel
-        h.update(rel.encode() + b"\0")
-        if p.is_symlink():
-            h.update(b"L" + os.readlink(p).encode())
-        elif p.is_file():
-            h.update(b"X" if os.access(p, os.X_OK) else b"F")
-            h.update(hashlib.sha256(p.read_bytes()).digest())
-        else:
-            h.update(b"D")
+        h.update(rel.encode() + b"\0" + file_state(rel).encode() + b"\0")
     return h.hexdigest()[:16]
 
 
@@ -157,13 +200,16 @@ class Run:
             f.write(json.dumps({"at": now(), "event": event, **kw}) + "\n")
 
     def plan(self):
-        return load(self.dir / "plan.json", {}) or {}
+        plan = load(self.dir / "plan.json", {}) or {}
+        if not isinstance(plan, dict):
+            raise Refused(f"{self.rel}/plan.json must be an object")
+        return plan
 
     def evals(self):
-        return (load(self.dir / "evals.json", {}) or {}).get("evals", [])
+        return load_records(self.dir / "evals.json", "evals")
 
     def tasks(self):
-        return self.plan().get("tasks", [])
+        return load_records(self.dir / "plan.json", "tasks")
 
     def status(self, tid):
         return self.s["tasks"].get(tid, "todo")
@@ -193,6 +239,22 @@ class Run:
             raise Refused("git HEAD, branch, or refs moved since the run started. The factory never "
                           "commits. Tell the user; do not try to undo it.")
 
+    def unowned_changes(self):
+        """Files changed in this run that no task owns, however the change was made."""
+        allowed = [g for t in self.tasks() for g in t.get("files", [])]
+        before = self.s.get("dirty_state", {})
+        return [f for f in changed_files() if not owns(allowed, f) and before.get(f) != file_state(f)]
+
+    def check_frozen(self):
+        """Refuse when the rules of this run were changed while it was being judged by them."""
+        if PROFILE.exists() and digest(PROFILE) != self.s.get("profile_hash", digest(PROFILE)):
+            raise Refused(".factory/profile.json changed during the run, so its checks can't be trusted. "
+                          "Restore it, or abort and start again with the new checks.")
+        if self.s.get("requirements_hash") not in (None, digest(self.dir / "requirements.md")):
+            raise Refused("requirements.md changed after the plan was accepted. Restore it. If the user wants "
+                          "something different, abort and start a run for that.")
+        self.check_evals_frozen()
+
     def check_evals_frozen(self):
         if self.s.get("evals_hash") and self.evals_hash() != self.s["evals_hash"]:
             raise Refused("the evals changed after they were frozen. If an eval is wrong, "
@@ -207,6 +269,24 @@ def profile():
     return p
 
 
+def stop_group(process):
+    """End a command and everything it left running, such as a server started in the background."""
+    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 2)):
+        try:
+            os.killpg(process.pid, sig)
+        except (ProcessLookupError, PermissionError):  # macOS reports a group of zombies as not permitted
+            break
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            time.sleep(0.05)
+    process.wait()
+
+
 def run_cmd(cmd, timeout, log):
     log.parent.mkdir(parents=True, exist_ok=True)
     start = dt.datetime.now()
@@ -216,9 +296,9 @@ def run_cmd(cmd, timeout, log):
         try:
             code = p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
             code = "timeout"
+        finally:
+            stop_group(p)
     return code, round((dt.datetime.now() - start).total_seconds(), 1)
 
 
@@ -394,9 +474,11 @@ def cmd_start(a):
     save(d / "state.json", {
         "id": rid, "title": a.title, "session": a.session or "", "started": now(), "phase": "intake",
         "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
-        "dirty_at_start": dirty, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
+        "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
+        "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
-    ACTIVE.write_text(rid)
+    write_atomic(d / "session", a.session or "")
+    write_atomic(ACTIVE, rid)
     Run().log("start", title=a.title)
     print(f"run {rid} started. Files go in .factory/runs/{rid}/")
     print(next_step(Run()))
@@ -404,6 +486,7 @@ def cmd_start(a):
 
 def cmd_checks(a):
     prof, r = profile(), Run()
+    r.check_frozen()
     before, results = fingerprint(), []
     for c in prof["checks"]:
         log = r.dir / "logs" / f"check-{re.sub(r'[^A-Za-z0-9]+', '-', c['name'])}.log"
@@ -430,6 +513,7 @@ def cmd_checks(a):
     else:
         r.s["checks"] = res
     r.save()
+    print(f"Code: {res['fingerprint']}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
 
 
@@ -466,7 +550,7 @@ def cmd_run_evals(a):
     r = Run()
     if not r.s["plan_ok"]:
         raise Refused("the plan and evals are not accepted yet")
-    r.check_evals_frozen()
+    r.check_frozen()
     res = execute_evals(r, f"r{r.s['round']}")
     for e in res["results"]:
         print(f"{'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}")
@@ -479,6 +563,7 @@ def cmd_run_evals(a):
     rub = [e["id"] for e in r.evals() if e.get("type") == "rubric"]
     if rub:
         print("Rubric evals to grade by reading and running the code: " + ", ".join(rub))
+    print(f"Code: {res['fingerprint']}")
     r.log("evals", failed=[e["id"] for e in res["results"] if not e["pass"]])
 
 
@@ -541,7 +626,7 @@ def cmd_plan_ok(a):
     if errs:
         raise Refused("plan rejected:\n  - " + "\n  - ".join(errs))
     if r.s["evals_hash"]:
-        r.check_evals_frozen()
+        r.check_frozen()
         if all(r.status(t["id"]) == "done" for t in tasks):
             raise Refused("this is a repair round: add at least one new task to plan.json for the findings")
     else:
@@ -554,6 +639,7 @@ def cmd_plan_ok(a):
                           "work was done. Fix them, or for a pure refactor set \"behavior_preserving\": \"why\" in plan.json.")
         r.s["evals_before"] = res["results"]
         r.s["evals_hash"] = r.evals_hash()
+        r.s["requirements_hash"] = digest(r.dir / "requirements.md")
         r.s["eval_ids"] = eids
         print(f"evals frozen. Passing before the work (they guard existing behavior): {', '.join(passing) or 'none'}")
     r.s["plan_ok"], r.s["phase"] = True, "build"
@@ -612,11 +698,11 @@ def cmd_task_done(a):
     for tid in a.ids:
         r.s["tasks"][tid] = "done"
     if not r.in_progress():
-        allowed = [g for t in r.tasks() for g in t["files"]]
-        stray = [f for f in changed_files() if f not in r.s["dirty_at_start"] and not owns(allowed, f)]
+        stray = r.unowned_changes()
         if stray:
             r.log("stray_files", files=stray)
-            print("Files changed that no task owns (the verifier must look at these): " + ", ".join(stray))
+            print("Files changed that no task owns. The verifier can't pass the run until a repair task owns "
+                  "or restores them: " + ", ".join(stray))
     r.save()
     print(next_step(r))
 
@@ -631,10 +717,14 @@ def cmd_record(a):
         print("memory recorded")
         return
     r.check_untouched()
-    if not (rep / "report.md").exists():
-        raise Refused(f"write your report to {r.rel}/{a.who}/report.md first")
+    r.check_frozen()
+    require_current_report(r, a.who, "Code", fp)
     if a.verdict == "PASS":
         if a.who == "verifier":
+            stray = r.unowned_changes()
+            if stray:
+                raise Refused("PASS refused, no task owns these changed files: " + ", ".join(stray) + ". Record FAIL "
+                              "and name them, so a repair task takes them on or restores them.")
             if not r.s["checks"] or r.s["checks"]["fingerprint"] != fp:
                 raise Refused("run `factory.py checks` on the current code first")
             if broken_checks(r):
@@ -649,8 +739,18 @@ def cmd_record(a):
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
 
 
+def require_current_report(r, who, label, expected):
+    """A report counts only for what it names, so one from an earlier state can't be reused."""
+    path = r.dir / who / "report.md"
+    if not path.exists():
+        raise Refused(f"write your report to {r.rel}/{who}/report.md first")
+    if not re.search(rf"^{label}:\s*`?{expected}`?\s*$", path.read_text(encoding="utf-8"), re.M):
+        raise Refused(f"{r.rel}/{who}/report.md is not about the current state. Check it again, then put "
+                      f"`{label}: {expected}` on a line of its own in the report.")
+
+
 def judge_gate(r, fp):
-    r.check_evals_frozen()
+    r.check_frozen()
     v = r.record("verifier")
     if not v or v["verdict"] != "PASS":
         raise Refused("the verifier has not passed the current code")
@@ -660,9 +760,11 @@ def judge_gate(r, fp):
     if ev["tree_changed"]:
         raise Refused("PASS refused, an eval changed source files")
     ran = {e["id"]: e["pass"] for e in ev["results"]}
-    g = load(r.dir / "judge" / "grades.json", {}) or {}
-    rub = {x["id"]: x for x in g.get("rubric", [])}
-    req = {x["id"]: x for x in g.get("requirements", [])}
+    grades = r.dir / "judge" / "grades.json"
+    rub = {x.get("id"): x for x in load_records(grades, "rubric")}
+    req = {x.get("id"): x for x in load_records(grades, "requirements")}
+    if (load(grades, {}) or {}).get("code") != fp:
+        raise Refused(f'grades.json is not about the current code. Grade it again and set "code": "{fp}"')
     bad = []
     for e in r.evals():
         if e.get("type", "command") == "command":
@@ -731,6 +833,7 @@ def cmd_resume(a):
     r.s["waiting"] = None
     if a.session:
         r.s["session"] = a.session
+        write_atomic(r.dir / "session", a.session)
     r.save()
     print(next_step(r))
 
@@ -739,7 +842,7 @@ def close(r, phase, headline):
     files = changed_files()
     ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
     before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
-    g = {x["id"]: x for x in (load(r.dir / "judge" / "grades.json", {}) or {}).get("rubric", [])}
+    g = {x.get("id"): x for x in load_records(r.dir / "judge" / "grades.json", "rubric")}
     mark = lambda ok: "pass" if ok else "FAIL" if ok is False else "not run"
     L = [f"# {r.s['title']}", "", headline, "", f"- Run: `{r.id}`", f"- Repair rounds used: {r.s['round']}",
          f"- Code fingerprint: `{fingerprint()}`", "- " + (f"Branch: `{r.s['baseline']['branch']}`, nothing committed or pushed"
@@ -765,7 +868,7 @@ def close(r, phase, headline):
     r.s["phase"], r.s["finished"], r.s["final_fingerprint"] = phase, now(), fingerprint()
     r.save()
     r.log(phase)
-    ACTIVE.write_text("")
+    write_atomic(ACTIVE, "")
     print("\n".join(L))
     print(f"\nFull report: {r.rel}/report.md")
 
@@ -773,7 +876,7 @@ def close(r, phase, headline):
 def cmd_finish(a):
     r = Run()
     r.check_untouched()
-    r.check_evals_frozen()
+    r.check_frozen()
     left = [t["id"] for t in r.tasks() if r.status(t["id"]) != "done"]
     if left or not r.s["plan_ok"]:
         raise Refused("tasks not finished: " + ", ".join(left))
@@ -790,8 +893,17 @@ def cmd_finish(a):
 
 
 def cmd_abort(a):
-    r = Run()
-    close(r, "stopped", f"**Stopped, not finished:** {a.reason}")
+    if a.force:
+        run_id = active_id()
+        if not run_id:
+            raise Refused("no active factory run")
+        write_atomic(ACTIVE, "")
+        print(f"run {run_id} closed without a report: {a.reason}. The code and .factory/runs/{run_id}/ are untouched.")
+        return
+    try:
+        close(Run(), "stopped", f"**Stopped, not finished:** {a.reason}")
+    except Refused as e:
+        raise Refused(f"{e}\nIf the run's own files are damaged, close it with `abort --force --reason ...`.")
 
 
 def next_step(r):
@@ -908,6 +1020,20 @@ def in_temp(p):
     return any(q.startswith(t + "/") for t in temps)
 
 
+# Credentials the database client reads by itself. No agent needs to see them.
+CREDENTIAL_FILES = re.compile(r"\.pgpass\b|\bPGPASS(?:FILE|WORD)\b|\.pg_service\.conf\b|\.my\.cnf\b")
+# A client run directly on this machine; one inside a container (`docker exec db psql`) is the repo's own test database.
+DATABASE_CLIENT = re.compile(r"(?:^|[;&|({`\n]\s*|\b(?:sudo|env|time|xargs)\s+|-c\s+[\"'])(?:\w+=\S*\s+)*(?:\S*/)?"
+                             r"(?:psql|pg_dump|pg_restore|pg_dumpall|createdb|dropdb|mysql|mysqldump|mongosh|sqlcmd)\b(?!\.|/)")
+SQL_WRITE = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|merge\s+into|truncate\s+\w|"
+                       r"(?:drop|alter|create)\s+(?:table|schema|database|index|view|role|user|function)|grant\s+\w+\s+on)\b", re.I)
+
+
+def writes_sql(inputs):
+    """Whether a connector call carries SQL that changes data, whatever the tool is called."""
+    return any(isinstance(value, str) and SQL_WRITE.search(value) for value in inputs.values())
+
+
 def judge_call(data, r):
     """Reason to deny this tool call, or None."""
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
@@ -919,6 +1045,8 @@ def judge_call(data, r):
         if not mcp_reads(tool):
             return (f"{tool} may change something outside this repo. During a factory run connectors are read-only. "
                     "Put what you wanted to do in the final summary for the user.")
+        if writes_sql(inp):
+            return "this query changes data. During a factory run connectors are read-only."
         return None
 
     if tool in ("Bash", "PowerShell"):
@@ -929,6 +1057,10 @@ def judge_call(data, r):
                     "Leave the changes in the working tree. Read-only git (status, diff, log, show) works.")
         if SHIP.search(cmd):
             return "publishing, releasing and deploying are off during a factory run; the user does those."
+        if CREDENTIAL_FILES.search(cmd):
+            return "stored database credentials are off limits. Database clients read them without showing them."
+        if DATABASE_CLIENT.search(cmd):
+            return "agents don't connect to databases directly during a factory run. Use the repo's own tests."
         for m in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", cmd):
             key = m.group(1) if m.group(1) != "record" else f"record {m.group(2)}"
             if key in STAGES and who != STAGES[key]:
@@ -948,6 +1080,8 @@ def judge_call(data, r):
     rel = rel_to_root(path, cwd) if path else ""
 
     if tool in ("Read", "Grep", "Glob"):
+        if CREDENTIAL_FILES.search(str(path)):
+            return "stored database credentials are off limits."
         if who == "factory-worker" and rel is not None and (rel + "/").startswith(".factory/"):
             if not (tool == "Read" and re.fullmatch(r"\.factory/(?:profile\.json|runs/[^/]+/(?:requirements\.md|plan\.json|verifier/report[^/]*\.md))", rel)):
                 return "workers don't see the evals; read requirements.md, plan.json or the verifier report."
@@ -982,9 +1116,26 @@ def judge_call(data, r):
     return None
 
 
+def hook_on_damaged_run(a, data, problem):
+    """Unreadable run state fails closed for the factory's own calls and leaves every other session alone."""
+    session_file = RUNS / active_id() / "session"
+    session = session_file.read_text().strip() if session_file.exists() else ""
+    ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
+    if a.event != "pre" or not (ours or (session and session == data.get("session_id"))):
+        return
+    command = (data.get("tool_input") or {}).get("command", "")
+    if re.fullmatch(r"python3 \.factory/factory\.py abort --force --reason (?:\"[^\"`$]*\"|'[^']*'|[\w-]+)", command.strip()):
+        return
+    raise Refused(f"{problem}\nTell the user. To close the run: `python3 .factory/factory.py abort --force --reason \"...\"`")
+
+
 def cmd_hook(a):
     data = json.load(sys.stdin)
-    r = Run() if active_id() else None
+    try:
+        r = Run() if active_id() else None
+    except Refused as e:
+        hook_on_damaged_run(a, data, e)
+        return
     ours = str(data.get("agent_type") or "").startswith("factory-") and bool(data.get("agent_id"))
     # Another session in the same repo is left alone.
     mine = bool(r) and (not r.s["session"] or r.s["session"] == data.get("session_id"))
@@ -1043,7 +1194,8 @@ def main():
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))
     add("finish", cmd_finish, "final gate and report")
-    add("abort", cmd_abort, "stop the run, leave the code", reason)
+    add("abort", cmd_abort, "stop the run, leave the code", reason,
+        (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
     add("hook", cmd_hook, "called by Claude Code", (["event"], {"choices": ["pre", "stop", "subagent-stop"]}))
     a = p.parse_args()
     if a.cmd == "record" and a.who != "memory" and not a.verdict:

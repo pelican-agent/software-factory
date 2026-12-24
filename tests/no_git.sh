@@ -27,8 +27,8 @@ hook(){ python3 -c "import json,sys;print(json.dumps(dict(session_id='S',cwd=sys
 hook Write '{"file_path":"tests/test_a.py"}' | grep -q deny && echo "ok unowned denied" || bad "unowned write"
 echo 'def hi(): return 1' > app/greet.py; echo y > dump.rdb
 [ "$($F diff --names)" = app/greet.py ] && echo "ok diff" || bad diff
-y done $F task-done T1; y checks $F checks; echo r > $D/verifier/report.md; y verifier $F record verifier PASS; y evals $F run-evals
-echo j > $D/judge/report.md; echo '{"requirements":[{"id":"AC1","met":true,"evidence":"e"}]}' > $D/judge/grades.json; y judge $F record judge PASS
+y done $F task-done T1; y checks $F checks; C=$(sed -n "s/^Code: //p" "$T/o"); echo "Code: $C" | tee $D/verifier/report.md > $D/judge/report.md; y verifier $F record verifier PASS; y evals $F run-evals
+echo '{"code":"'$C'","requirements":[{"id":"AC1","met":true,"evidence":"e"}]}' > $D/judge/grades.json; y judge $F record judge PASS
 echo m > $D/memory/report.md; y memory $F record memory; y finish $F finish; y "second run" $F start two
 M="$T/mono"; mkdir -p "$M/services/api" "$M/web app"; cd "$M"; git init -q; touch services/api/go.mod; echo '{"scripts":{"test":"x"}}' > "web app/package.json"
 y "attach monorepo" "$K/.factory/attach.sh"

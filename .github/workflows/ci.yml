@@ -17,3 +17,4 @@ jobs:
       - run: python3 --version
       - run: tests/engine.sh
       - run: tests/no_git.sh
+      - run: python3 -m unittest discover -s tests

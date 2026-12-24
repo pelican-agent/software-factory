@@ -59,10 +59,16 @@ echo '{"session_id":"S","background_tasks":[{"status":"running"}]}' | $F hook st
 echo 'export const sub=(a,b)=>a-b;' > src/sub.mjs
 $F task-done T1 T2; $F wave; $F task-done T3
 no_ "judge before verifier" $F record judge PASS
-echo r > $D/verifier/report.md; no_ "verifier pass without checks" $F record verifier PASS
+code(){ $F checks | sed -n "s/^Code: //p"; }
+echo r > $D/verifier/report.md; no_ "report about no particular code" $F record verifier PASS
+echo "Code: $(code)" > $X/r; python3 - $D <<'P'
+import json,sys
+p=sys.argv[1]+"/state.json";d=json.load(open(p));d["checks"]=None;json.dump(d,open(p,"w"))
+P
+cp $X/r $D/verifier/report.md; no_ "verifier pass without checks" $F record verifier PASS
 echo '{"session_id":"S","agent_id":"x","agent_type":"factory-verifier"}' | $F hook subagent-stop | grep -q block && echo "ok verifier must record" || bad subagent-stop
-$F checks; yes_ "verifier pass" $F record verifier PASS; $F run-evals; echo j > $D/judge/report.md
-echo '{"requirements":[{"id":"AC1","met":true,"evidence":"e"},{"id":"AC2","met":true,"evidence":"e"}],"rubric":[{"id":"E4","pass":true,"evidence":"e"}]}' > $D/judge/grades.json
+$F checks; yes_ "verifier pass" $F record verifier PASS; $F run-evals; cp $X/r $D/judge/report.md; C=$(sed "s/Code: //" $X/r)
+echo '{"code":"'$C'","requirements":[{"id":"AC1","met":true,"evidence":"e"},{"id":"AC2","met":true,"evidence":"e"}],"rubric":[{"id":"E4","pass":true,"evidence":"e"}]}' > $D/judge/grades.json
 no_ "judge pass with failing edge eval" $F record judge PASS; yes_ "judge fail" $F record judge FAIL
 no_ "finish early" $F finish; $F rework; no_ "repair without tasks" $F plan-ok
 echo 'process.exit(0)' > $D/evals/e2.mjs; no_ "tampered eval" $F run-evals
@@ -73,7 +79,13 @@ p=sys.argv[1]+"/plan.json";d=json.load(open(p));d["tasks"].append({"id":"R1-1","
 P
 yes_ "repair plan" $F plan-ok; $F wave
 echo 'export const sub=(a,b)=>{if(typeof a!=="number"||typeof b!=="number")throw new TypeError("n");return a-b};' > src/sub.mjs
-$F task-done R1-1; no_ "stale verifier verdict" $F finish; $F checks; $F record verifier PASS; $F run-evals; yes_ "judge pass" $F record judge PASS; $F next
+$F task-done R1-1; no_ "stale verifier verdict" $F finish; C=$(code); no_ "report from the last round" $F record verifier PASS
+echo "Code: $C" | tee $D/verifier/report.md > $D/judge/report.md; $F record verifier PASS; $F run-evals; no_ "grades from the last round" $F record judge PASS
+python3 - $D $C <<'P'
+import json,sys
+p=sys.argv[1]+"/judge/grades.json";d=json.load(open(p));d["code"]=sys.argv[2];json.dump(d,open(p,"w"))
+P
+yes_ "judge pass" $F record judge PASS; $F next
 echo m > $D/memory/report.md; perl -pi -e 's/^- Never skip/- Maybe skip/' CLAUDE.md; no_ "memory edits outside markers" $F record memory
 perl -pi -e 's/^- Maybe skip/- Never skip/' CLAUDE.md; perl -pi -e 's/^(<!-- factory:rules:start -->)/$1\n- Validate numeric input, because strings subtract to NaN. (2026-12-24)/' CLAUDE.md; yes_ memory $F record memory
 echo '//x' >> src/sub.mjs; no_ "edit after verdict" $F finish; perl -ni -e 'print unless m{^//x}' src/sub.mjs
