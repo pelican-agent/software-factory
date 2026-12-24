@@ -1428,6 +1428,8 @@ def cmd_record(a):
     (rep / f"report-round{r.s['round']}.md").write_text(text)
     r.s["records"][a.who] = {"verdict": a.verdict, "fingerprint": fp, "round": r.s["round"], "at": now()}
     r.save()
+    if a.lesson:
+        r.log("lesson", who=a.who, text=a.lesson)
     r.log("verdict", who=a.who, verdict=a.verdict, round=r.s["round"])
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
 
@@ -1472,6 +1474,35 @@ def judge_gate(r, fp):
             bad.append(f"{ac} not marked met with evidence in grades.json")
     if bad:
         raise Refused("PASS refused:\n  - " + "\n  - ".join(bad))
+
+
+def went_wrong(r):
+    """What the memory agent could learn from, as the engine saw it. Empty after a clean run."""
+    reasons = []
+    if r.s["round"]:
+        reasons.append("repair rounds")
+    if r.s["amendments"]:
+        reasons.append("corrected evals")
+    if len(r.events("design_ok")) > 1:
+        reasons.append("a revised design")
+    if r.events("stray_files"):
+        reasons.append("changed files that no task owned")
+    if any(event["failed"] and not event.get("baseline") for event in r.events("checks", "evals", "flows")):
+        reasons.append("failed checks or evals")
+    if any(event["verdict"] == "FAIL" for event in r.events("verdict")):
+        reasons.append("a failed verdict")
+    if r.events("lesson"):
+        reasons.append("a lesson an agent reported")
+    return reasons
+
+
+def memory_recorded(r):
+    return (r.s["records"].get("memory") or {}).get("round") == r.s["round"]
+
+
+def memory_due(r):
+    """The memory agent runs once per round, and only when there is something to learn from."""
+    return bool(went_wrong(r)) and not memory_recorded(r)
 
 
 def check_memory(r):
@@ -1563,7 +1594,7 @@ def report(r, headline):
         L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
     before = rule_lines((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     new = [rule for rule in rule_lines(read_rules()) if rule not in before]
-    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None"])
+    return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None" if memory_recorded(r) or went_wrong(r) else "None. Nothing went wrong, so there was nothing to learn from."])
 
 
 def close(r, phase, lines):
@@ -1665,9 +1696,10 @@ def cmd_finish(a):
     if broken_checks(r):
         raise Refused("checks fail: " + ", ".join(broken_checks(r)))
     judge_gate(r, fingerprint())
-    if (r.s["records"].get("memory") or {}).get("round") != r.s["round"]:
-        raise Refused("factory-memory has not run for this round")
-    check_memory(r)
+    if memory_due(r):
+        raise Refused(f"factory-memory has not run for this round, and there was {', '.join(went_wrong(r))}")
+    if memory_recorded(r):
+        check_memory(r)
     lines = report(r, "**Verified and judged. Ready for your review.**")
     if r.mode in ("commit", "push"):
         lines += ["", "## Commit and push", ""] + ship(r, changed_files())
@@ -1767,11 +1799,11 @@ def next_step(r):
         if rec["verdict"] == "FAIL":
             if not spent:
                 return head + "run `python3 .factory/factory.py rework`"
-            if (s["records"].get("memory") or {}).get("round") != s["round"]:
+            if memory_due(r):
                 return head + "repair rounds are used up. Launch factory-memory, then abort"
             return head + "run `python3 .factory/factory.py abort --reason \"...\"` and tell the user what still fails"
-    if (s["records"].get("memory") or {}).get("round") != s["round"]:
-        return head + "launch factory-memory"
+    if memory_due(r):
+        return head + f"launch factory-memory; there was {', '.join(went_wrong(r))}"
     return head + "run `python3 .factory/factory.py finish` and give the user its summary"
 
 
@@ -1850,7 +1882,7 @@ def unrecorded_result(agent, r):
         "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
         "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
         "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
-        "factory-memory": ((r.s["records"].get("memory") or {}).get("round") == r.s["round"], "record memory"),
+        "factory-memory": (memory_recorded(r), "record memory"),
     }.get(agent, (True, None))
     return None if recorded else command
 
@@ -1981,7 +2013,8 @@ def main():
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
     add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
-        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}))
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}),
+        (["--lesson"], {"default": "", "help": "verifier and judge: a mistake that a rule for this repo could prevent"}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
     add("resume", cmd_resume, "continue a run", (["--session"], {"default": ""}))

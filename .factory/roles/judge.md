@@ -26,4 +26,4 @@ Write `judge/grades.json` in the run folder:
 
 and `judge/report.md`: that `Code: <value>` on its own line, the verdict, a short reason, and for a FAIL what is missing with the eval or criterion id. If an eval contradicts the requirements, say so under `Eval defect`, with proof; you can't change it yourself.
 
-Then run `python3 .factory/factory.py record judge PASS` or `... FAIL`. The engine refuses PASS unless every eval passes on the current code, every criterion has evidence, and the report and grades name the current code. Reply with the verdict and the reasons.
+Then run `python3 .factory/factory.py record judge PASS` or `... FAIL`. If a rule for this repo could have prevented a mistake you found, add `--lesson "<the mistake in one sentence>"`. The engine refuses PASS unless every eval passes on the current code, every criterion has evidence, and the report and grades name the current code. Reply with the verdict and the reasons.

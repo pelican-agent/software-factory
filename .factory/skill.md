@@ -113,7 +113,7 @@ Do what `NEXT:` says, repeat. When launching an agent, give it the run folder pa
 - **Orchestrator:** the run folder, and whether `NEXT:` wants the design or the plan. In a repair round also the failure reason and the report paths.
 - **Workers:** one agent per task that `NEXT:` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
 - **Log checker:** the run folder. If it records `UNAVAILABLE`, `NEXT:` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort.
-- **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one.
+- **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one. After a clean run there is no memory agent; the engine decides.
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
 - Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.
 

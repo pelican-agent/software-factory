@@ -123,5 +123,64 @@ class NextStepComesAlong(FactoryTest):
             self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""), engine)
 
 
+class LearningOnlyWhenThereIsSomething(FactoryTest):
+    def test_clean_run_needs_no_memory_agent(self):
+        self.build()
+        self.verify()
+        self.judge()
+        self.assertIn("NEXT: run `python3 .factory/factory.py finish`", self.factory("next"))
+        self.assertIn("Nothing went wrong, so there was nothing to learn from.", self.factory("finish"))
+
+    def needs_memory(self, because):
+        self.assertIn(f"launch factory-memory; there was {because}", self.factory("next"))
+        self.refused("finish", because="factory-memory has not run")
+        self.learn()
+        self.assertIn("## Rules added to CLAUDE.md\n\nNone\n", self.factory("finish"))
+
+    def test_reported_lesson(self):
+        self.build()
+        self.run_file("verifier/report.md", f"Code: {self.code()}\n")
+        self.factory("record", "verifier", "PASS", "--lesson", "Dates were read as US dates.")
+        self.judge()
+        self.needs_memory("a lesson an agent reported")
+        self.assertTrue(any("US dates" in path.read_text() for path in self.repo.glob(".factory/runs/*/events.jsonl")))
+
+    def test_failed_check_that_was_fixed(self):
+        self.edit_json(".factory/profile.json", checks=[{"name": "test", "run": "! grep -q broken src/app.txt"}])
+        self.build()
+        self.write("src/app.txt", "new, broken\n")
+        self.factory("checks")
+        self.write("src/app.txt", "new\n")
+        self.verify()
+        self.judge()
+        self.needs_memory("failed checks or evals")
+
+    def test_repair_round(self):
+        self.build()
+        self.run_file("verifier/report.md", f"Code: {self.code()}\n")
+        self.factory("record", "verifier", "FAIL")
+        self.factory("rework")
+        plan = json.loads((self.run_dir / "plan.json").read_text())["tasks"]
+        self.run_file("plan.json", {"tasks": plan + [{**plan[0], "id": "R1-1"}]})
+        self.factory("plan-ok")
+        self.factory("task-done", "R1-1")
+        self.verify()
+        self.judge()
+        self.needs_memory("repair rounds, a failed verdict")
+
+    def test_revised_design(self):
+        self.start()
+        self.factory("checks", "--baseline")
+        self.design()
+        self.approve(reason="The user wanted it simpler.")
+        self.plan()
+        self.factory("plan-ok")
+        self.write("src/app.txt", "new\n")
+        self.factory("task-done", "T1")
+        self.verify()
+        self.judge()
+        self.needs_memory("a revised design")
+
+
 if __name__ == "__main__":
     unittest.main()
