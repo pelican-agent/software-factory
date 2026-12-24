@@ -38,6 +38,16 @@ def in_kit(path):
     return is_guest() and (path == KIT or KIT in path.parents)
 
 
+def main_checkout():
+    """The main folder of the repo when this is one of its worktrees, else None. Worktrees come and go; it stays."""
+    link = ROOT / ".git"
+    if not link.is_file():
+        return None
+    worktree = (ROOT / link.read_text().partition("gitdir:")[2].strip()).resolve()
+    main = worktree.parent.parent.parent
+    return main if worktree.parent.name == "worktrees" and (main / ".git").is_dir() else None
+
+
 def checkouts():
     """This folder and every other worktree of the same repo."""
     git_folder, others = ROOT / ".git", []

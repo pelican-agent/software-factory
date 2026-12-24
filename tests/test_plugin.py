@@ -66,6 +66,56 @@ class Projects(FactoryTest):
         self.start()
         self.assertIn("use node 22", (self.repo / ".factory/profile.json").read_text())
 
+    def in_worktree(self, name):
+        self.repo = self.main / name
+        self.sh("git", "worktree", "add", "-q", "-b", name, str(self.repo), cwd=self.main)
+
+    def test_settings_outlive_the_worktree_where_setup_ran(self):
+        self.main = self.repo
+        self.sh("rm", "-r", ".factory")
+        self.in_worktree("setup")
+        self.factory("init")
+        self.edit_json(".factory/profile.json", checks=[{"name": "test", "run": "true"}], notes=["use node 22"])
+        self.write(".factory/flows/ping.json", {"name": "ping"})
+        self.assertIn(str(self.main), self.factory("keep-settings"))
+        self.sh("git", "worktree", "remove", "--force", str(self.repo), cwd=self.main)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.main), "")
+        self.in_worktree("later")
+        self.factory("models")
+        self.assertIn("use node 22", (self.repo / ".factory/profile.json").read_text())
+        self.assertTrue((self.repo / ".factory/flows/ping.json").exists())
+
+    def test_a_run_keeps_settings_only_where_there_are_none(self):
+        self.main = self.repo
+        self.sh("rm", "-r", ".factory")
+        self.in_worktree("first")
+        for notes in (["first"], ["second"]):
+            self.factory("init")
+            self.edit_json(".factory/profile.json", checks=[{"name": "test", "run": "true"}], notes=notes)
+            self.start()
+            self.assertIn("first", (self.main / ".factory/profile.json").read_text())
+            self.factory("abort", "--reason", "x")
+
+    def test_settings_of_others_are_left_alone(self):
+        self.main = self.repo
+        before = (self.main / ".factory/profile.json").read_text()
+        self.start()
+        run_in_main = self.main / ".factory/runs/ACTIVE"
+        self.in_worktree("other")
+        self.factory("init")
+        self.edit_json(".factory/profile.json", notes=["mine"])
+        self.refused("keep-settings", because="is active")
+        self.assertIn("in this worktree only", self.factory("models", "worker=sonnet"))
+        run_in_main.write_text("")
+        self.write(".factory/.gitignore", "runs/\n")
+        self.git("add", ".factory/profile.json")
+        self.assertIn("shared through git", self.factory("keep-settings"))
+        self.git("rm", "-q", "--cached", ".factory/profile.json")
+        (self.main / ".factory/factory.py").write_text("")
+        self.assertIn("its own copy", self.factory("keep-settings"))
+        self.assertEqual((self.main / ".factory/profile.json").read_text(), before)
+        self.assertFalse(self.allowed("Bash", agent="factory-worker", command="python3 .factory/factory.py keep-settings"))
+
     def test_own_copy_of_a_project_goes_first(self):
         self.sh(str(KIT / ".factory/attach.sh"), str(self.repo))
         self.assertIn("own copy", json.loads(self.hook("command", command_name="factory:factory", command_args="x").stdout)["reason"])

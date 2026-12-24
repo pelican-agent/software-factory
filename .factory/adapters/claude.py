@@ -32,7 +32,7 @@ def plugin_words(kit=PLUGIN_FOLDER):
     """
     return {**WORDS, "engine": f'python3 "{kit}/plugin/factory.py"', "reference": f"{kit}/.factory/README.md",
             "agent": f"{PLUGIN}:",
-            "approve_checks": "The checks need no approval of their own, because the engine runs them.",
+            "approve_checks": f'Run `python3 "{kit}/plugin/factory.py" keep-settings`, so that every worktree of this repo has them.',
             "rules_file": f"the project's rules file (`rules_file` in `.factory/profile.json`, else `{RULES_FILES[0]}`)"}
 
 

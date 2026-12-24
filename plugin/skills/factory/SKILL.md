@@ -46,7 +46,7 @@ Fit the factory to this repo. Change nothing except `.factory/profile.json` and,
 3. Run each check once. Where one fails, find out whether the command, the environment or the code is at fault.
 4. If the project has an `AGENTS.md` but its learned rules are kept elsewhere, ask whether they should move there, so that other coding tools read them too: `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" rules-file AGENTS.md`.
 5. Show the user which model each agent uses: `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" models`. The agents that design, verify and grade use the strongest model included in the usual plans. If the user wants others, `models <tier or agent>=<model>` changes them. Don't suggest a weaker model for those agents.
-6. The checks need no approval of their own, because the engine runs them. Show the user the checks, their results and the notes.
+6. Run `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" keep-settings`, so that every worktree of this repo has them. Show the user the checks, their results and the notes.
 7. Ask once whether they want personalised tests: their own API flows, run against the real service and checked in the database. If not, create nothing for them. If `.factory/flows/` already has some, ask whether to add or change any.
 
 ### Personalised tests
