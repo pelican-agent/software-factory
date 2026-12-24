@@ -91,6 +91,24 @@ An action the adapter can't classify is refused for factory agents during a run.
 5. **Agents' prompts may trigger the user-prompt hook too.** Anything with an `agent_id` must never count as the user choosing a mode or approving.
 6. **Some tools bypass hooks,** such as hosted web search. The docs call hooks "a useful guardrail". Ours says the same, and the final checks don't depend on them.
 
+## Which model does what
+
+**Decision:** the agents that decide or judge use the strongest model included in the user's plan (2026-12-24). We don't save tokens there.
+
+| Agents | Tier | Claude Code | Codex CLI |
+|---|---|---|---|
+| Orchestrator (design and plan), principal engineer, verifier, judge | `strongest` | `opus`, which always means the latest Opus | GPT-6.3 Astra where the plan offers it, otherwise GPT-6.2 Sol |
+| Worker | `session` | the model of the user's session | the same |
+| Memory, log checker | `light` | `sonnet` | GPT-6 Luna, to be tested |
+
+- **"Included" matters.** Claude's Fable models are more capable than Opus, but on some plans they are billed as extra usage. The factory never picks one by itself; the user can set it in `profile.json`.
+- **The engine can't see the user's plan.** Setup proposes these defaults, asks once where it depends on the plan, and saves the answer.
+- **No silent downgrade.** The report names the model each agent really used, and points out when a `strongest` agent ran on something else.
+- **Names are kept in one place** per adapter. Codex model names change, so they are checked again in step 4.
+- **Shared blind spots:** the same model designs and judges. Fresh context helps, and frozen evals and the repo's own checks don't depend on a model at all.
+
+Claude Code already works this way today; the setting, the check and the Codex side are new.
+
 ## Using fewer tokens
 
 ### Where they go today
@@ -117,7 +135,7 @@ All output together was 27% of the cost. Of the text written, 52% was designs, p
 | **Skip the memory agent after a clean run.** The engine knows when nothing failed, was amended or was reported as a finding. | 7% on clean runs | Low |
 | **Shorter reports.** Verdict first, no recap, no table of things that passed; details only for findings. | about 5% | Medium: evidence must stay |
 | **Start runs in a new session,** not at the end of a long one. Advice in the docs. | Large when the session is long | None |
-| **Cheaper models for some agents.** | Unknown | High: test before changing any default |
+| **Compact JSON** in the files agents exchange | About 12% of those files, well under 1% of the cost | None |
 
 ### Ponytail and caveman
 
@@ -130,11 +148,34 @@ Both are prompt files for coding agents. The numbers they advertise are their ow
 | **Expected saving here** | Small directly, since the worker is 5% of the cost. Less code also means less to verify and judge. | About 2%. It tells the agent to write files such as reports in normal prose, and chat is 7% of the output. |
 | **Keep it away from** | The orchestrator. The design is chosen on trade-offs, not on least code. | The design page, approval questions, evidence and learned rules |
 
-**Recommendation:** support both as an option, and don't build either in.
+**Decision:** both are optional and neither is built in (2026-12-24).
 
 - **Opt in per agent** in `profile.json`, for example `"skills": {"worker": ["ponytail"]}`. The installer adds it to that agent's file. Setup mentions it only when the skill is already installed.
 - **Not a dependency.** The factory installs nothing today, and these skills change on their own schedule. An update could change how agents behave in the middle of a project. Caveman's larger tools (input compression, its own command line) are out of scope.
 - **Take the ideas that fit** into our own prompts, in our own words and with credit: answer first and no recap for reports; check every caller before a fix, and note the limit of a deliberate shortcut, for workers.
+
+### Formats for the specs
+
+| | Finding | Recommendation |
+|---|---|---|
+| **ASD-STE100** (simplified technical English) | Short active sentences and one term per thing make criteria and contracts harder to misread. It is about clarity first; shorter text is a bonus. | **Use its principles** in the prompts for requirements, design, plan and reports: at most 20 words in an instruction, active voice, one word for one thing, exact numbers. Not the full standard, which comes with its own approved dictionary. |
+| **[TOON]** (compact replacement for JSON) | Measured on the trial's files: 12% smaller than what the agents wrote, the same as plain compact JSON. Designs and plans are about 85% sentences, and TOON only shrinks the structure around them. Its own docs advise against it for uneven data. | **Don't use it.** Compact JSON gives the same saving, and Python reads it without a new parser. |
+
+### Tools that trim context
+
+About 72% of the trial's cost was reading, so this is the right place to look. But these tools change what an agent sees, and our verifier and judge must see the real output.
+
+| | [Headroom] (Apache 2.0) | [context-mode] (source-available, not open source) |
+|---|---|---|
+| **How it works** | A local proxy between the coding tool and the model that compresses what is sent. The original can be fetched back. | Its own tools run commands in a sandbox and return only the relevant part |
+| **Claimed saving** | 15-20% for coding agents | Up to 99% of a single large output |
+| **Problem for us** | Every request passes through a third program. It may shorten the evidence the judge relies on. | Commands run through its tools bypass our shell guards. For that reason the factory refuses those tools during a run today. Needs Node 24. |
+
+**Recommendation:** build neither in. Fix the cause first: our own engine and prompts put too much into the context. Headroom works outside the factory, so anyone can try it; we test it with the method below and document the result. context-mode stays blocked during runs unless its commands can be checked by our guard.
+
+[TOON]: https://github.com/toon-format/toon
+[Headroom]: https://github.com/headroomlabs-ai/headroom
+[context-mode]: https://github.com/mksglu/context-mode
 
 **How we know it works:** the same three requests (small feature, bug fix, change across files), each run three times before and after each change. Keep a change only if the cost drops and the hidden evals, the verifier's findings and seeded bugs come out no worse. One change at a time.
 
@@ -163,6 +204,7 @@ Each is its own pull request into `feature/v2.0`, and `main` stays releasable th
 | 1 | **Split without changing behaviour:** `guard.py`, `adapters/claude.py`, neutral events | All existing tests pass unchanged; no tool names left in `factory.py` and `guard.py`, checked by a test |
 | 2 | **One source for roles and the skill,** Claude files generated from it | The generated files give the same instructions as today's |
 | 3 | **Rules file setting and typed approval** | Tests cover both file layouts and both ways to approve |
+| 3a | **Model tiers** in the role files and `profile.json` | The report names the model each agent used; tests cover a missing model |
 | 3b | **Use fewer tokens:** a usage summary per run, then the changes above one by one, then optional skills | At least 20% cheaper on the three test requests, with no loss in quality |
 | 4 | **Codex adapter** | The shared guard tests pass on recorded Codex data, plus tests for points 1 to 6 |
 | 5 | **Installer and move from 1.x** | Updating a real 1.x project loses nothing; running it twice changes nothing |
@@ -186,7 +228,11 @@ GitHub Copilot CLI looks like the easiest third tool: its docs say hooks can blo
 
 ## Decisions
 
-**Made:** option A, for Claude Code and Codex CLI. Cursor and Gemini CLI are left out of 2.0 (2026-12-24).
+**Made** (2026-12-24):
+
+- Option A, for Claude Code and Codex CLI. Cursor and Gemini CLI are left out of 2.0.
+- Ponytail and caveman are optional add-ons.
+- The strongest model included in the plan for design, planning, review, verification and grading.
 
 **Still needed:**
 
