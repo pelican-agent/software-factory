@@ -128,7 +128,8 @@ class Review(DesignTest):
         self.hook("command", command_name="factory", command_args="approve")
         self.assertIsNone(self.state()["design"]["approved"])
         self.review("PASS")
-        self.assertIn("schema or data migration", self.factory("design"))
+        self.assertIn("## Principal engineer review\n\nPassed.", self.factory("design"))
+        self.assertIn("schema or data migration", (self.run_dir / "design-details.md").read_text())
         self.answer_design()
         self.assertTrue(self.state()["design"]["approved"])
 
@@ -243,7 +244,9 @@ class Changes(DesignTest):
         self.assertIn("Approve this design?", self.factory("next"))
         page = self.factory("design")
         self.assertIn("Passed with changes, which are in this version", page)
-        self.assertIn("**F1:** No retry. Change: Add retry. Test: A test sees retry.", page)
+        self.assertIn("Changes they asked for: 1. Each gets its own test.", page)
+        self.assertNotIn("Add retry", page)
+        self.assertIn("**F1:** No retry. Change: Add retry. Test: A test sees retry.", (self.run_dir / "design-details.md").read_text())
         self.answer_design()
         self.assertTrue(self.state()["design"]["approved"])
 
@@ -368,6 +371,69 @@ class Changes(DesignTest):
         for agent in (PRINCIPAL, ORCHESTRATOR):
             self.assertFalse(self.allowed("Write", agent=agent, file_path=numbered))
             self.assertFalse(self.allowed("Write", agent=agent, file_path=str(self.run_dir / "reviews/1/report.md")))
+
+
+class Page(DesignTest):
+    """The user approves one short page; everything else is in a file beside it."""
+
+    PAGE = {"builds": "Orders can be exported.", "why": "It reuses the list.", "accepts": ["Exports over 1 GB fail."],
+            "decisions": [{"question": "Who may export?", "recommended": "Only the owner.", "otherwise": "Staff see all prices."}]}
+
+    def test_it_has_what_the_user_decides_on_and_nothing_else(self):
+        self.design(page=self.PAGE, contracts="export(path) -> int", risks=["The disk can be full."])
+        page = self.factory("design")
+        for text in ("Orders can be exported.", "## Recommended: Edit in place\n\nIt reuses the list.", "- Exports over 1 GB fail.",
+                     "- **Who may export?** Recommended: Only the owner. Otherwise: Staff see all prices.", "design-details.md. You approve them too."):
+            self.assertIn(text, page)
+        details = (self.run_dir / "design-details.md").read_text()
+        for text in ("export(path) -> int", "The disk can be full.", "Read the text.", "meets the ask"):
+            self.assertNotIn(text, page)
+            self.assertIn(text, details)
+
+    def test_a_long_or_incomplete_page_is_refused(self):
+        self.design()
+        design = json.loads((self.run_dir / "design.json").read_text())
+        for page, because in ((None, "needs `page`"), ({**self.PAGE, "why": ""}, "needs `page`"), ({**self.PAGE, "accepts": "x"}, "`page.accepts`"),
+                              ({**self.PAGE, "accepts": [""]}, "`page.accepts`"), ({**self.PAGE, "decisions": [{"question": "x"}]}, "`page.decisions`"),
+                              ({**self.PAGE, "decisions": None}, "`page.decisions`"), ({**self.PAGE, "builds": "word " * 501}, "the limit is 500")):
+            with self.subTest(because):
+                self.run_file("design.json", {**design, "page": page})
+                self.refused("design-ok", because=because)
+        self.run_file("design.json", {**design, "page": {**self.PAGE, "builds": "word " * 470}})
+        self.factory("design-ok")
+
+    def test_a_design_from_an_older_engine_gets_a_page_first(self):
+        self.design()
+        design = json.loads((self.run_dir / "design.json").read_text())
+        self.run_file("design.json", {key: value for key, value in design.items() if key != "page"})
+        state = self.state()
+        state["design"]["checked"] = self.hash_of_design()
+        self.run_file("state.json", state)
+        self.refused("design", because="to add `page` to design.json")
+
+    def hash_of_design(self):
+        import hashlib
+        text = hashlib.sha256()
+        for name in ("requirements.md", "design.json"):
+            text.update(name.encode() + b"\0" + (self.run_dir / name).read_bytes() + b"\0")
+        return text.hexdigest()[:12]
+
+    def test_a_question_of_the_principal_engineer_reaches_the_user(self):
+        self.design(review_triggers=["security"])
+        self.run_file("design-review/report.md", f"Design: {self.design_hash()}\nGood.\n\n## For your decision\n\nAn export costs 1 cent.\n\n## Notes\n\nNone of it matters.\n")
+        self.factory("record", "design-review", "PASS")
+        page = self.factory("design")
+        self.assertIn("**The principal engineer leaves this to you:**\n\nAn export costs 1 cent.\n", page)
+        self.assertNotIn("None of it matters", page)
+        self.run_file("requirements.md", "- AC1: app says new\n- AC2: other is untouched\n- AC3: an export may cost 1 cent\n")
+        self.design(review_triggers=["security"], reason="As the user answered.")
+        self.assertNotIn("leaves this to you", self.factory("design"))
+
+    def test_the_second_reviewer_sees_changes_of_the_page(self):
+        self.design(page=self.PAGE, review_triggers=["security"])
+        self.review("FAIL")
+        self.design(page={**self.PAGE, "accepts": ["Exports over 2 GB fail."]}, review_triggers=["security"])
+        self.assertIn("-- Exports over 1 GB fail.\n+- Exports over 2 GB fail.", self.factory("design-changes"))
 
 
 class Validation(DesignTest):

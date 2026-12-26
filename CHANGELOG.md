@@ -6,6 +6,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
+- You approve one short page: what gets built, why, what you accept, what only you can decide, the slices, and the result of the review. The design is refused if this page has more than 500 words. Interfaces, files, risks, tests and the compared options are in `design-details.md` in the run folder.
 - Large requests are built in slices. Above 30 acceptance criteria (`max_criteria` in `profile.json`), the design has to cut the request into slices or say why you want it in one piece. You approve the design once. Each slice is then planned, built, verified and graded before the next one starts, and the evals of earlier slices keep running. You can stop after any slice with what works: `finish --stop-here`.
 - `factory.py diff --slice` shows only what changed since the last finished slice, so the verifier doesn't read the earlier ones again.
 

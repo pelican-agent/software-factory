@@ -72,6 +72,8 @@ REVIEW_TRIGGERS = {
 MAX_DESIGN_REVIEWS = 2
 # More criteria than this are built in slices, each planned, verified and graded on its own. `max_criteria` in the profile.
 MAX_CRITERIA = 30
+# The user reads the page before they approve, so it has to stay short: words in `page` and `slices` together.
+PAGE_WORDS = 500
 # What a principal engineer may fail a design for. Every other fault has a fix they can write down, and that is `CHANGES`.
 FAIL_REASONS = {"wrong-option": "another option should be built", "unmet-criterion": "no change to this option meets a criterion"}
 SNAPSHOT = FDIR / "snapshot.git"
@@ -1332,6 +1334,26 @@ def design_problems(design):
     return problems
 
 
+def page_problems(design):
+    """Check that the page the user decides on is complete and short enough to be read."""
+    page = design.get("page")
+    if not isinstance(page, dict) or not filled(page, "builds", "why"):
+        return ["design.json needs `page` with `builds` and `why`: the user reads only that before they approve"]
+    accepts, decisions = page.get("accepts"), page.get("decisions")
+    if not isinstance(accepts, list) or not all(isinstance(item, str) and item.strip() for item in accepts):
+        return ["`page.accepts` must be a list of strings: limits, costs and risks the user accepts by approving"]
+    if not isinstance(decisions, list) or not all(isinstance(each, dict) and filled(each, "question", "recommended", "otherwise") for each in decisions):
+        return ['`page.decisions` must be a list like {"question": "...", "recommended": "...", "otherwise": "..."}; an empty one is fine']
+    parts = design.get("slices") if isinstance(design.get("slices"), list) else []
+    texts = [page["builds"], page["why"], *accepts, *(each[key] for each in decisions for key in ("question", "recommended", "otherwise")),
+             *(str(part.get(key, "")) for part in parts if isinstance(part, dict) for key in ("title", "goal"))]
+    words = sum(len(text.split()) for text in texts)
+    if words > PAGE_WORDS:
+        return [f"`page` and `slices` have {words} words together; the limit is {PAGE_WORDS}, because the user reads all of it. Keep what they "
+                "have to know or decide, and move the rest to `reason`, `risks` or `contracts`"]
+    return []
+
+
 def fix_answer_problems(r, design):
     """Check what the design says about the changes in fixes.json that it doesn't make as they were written."""
     known, answered, problems = [fix["id"] for fix in r.s["design"].get("fixes", [])], [], []
@@ -1393,7 +1415,7 @@ def approval_question(r):
 
 
 def design_text(design):
-    """The design as a page of text. Two versions of it can be compared line by line, which design.json can't."""
+    """The whole design as text. Two versions of it can be compared line by line, which design.json can't."""
     lines = [design["problem"], "", "## Options"]
     for option in design["options"]:
         lines += ["", f"### {option['name']}" + (" (recommended)" if option["name"] == design["recommended"] else ""),
@@ -1403,11 +1425,9 @@ def design_text(design):
         lines += ["", f"Only one realistic option: {design['single_option_reason']}"]
     lines += ["", "## Why this one", "", design["reason"]]
     if design.get("slices"):
-        lines += ["", "## Slices", "", "Built, verified and graded one after another. After each one you can stop with what works.", ""]
+        lines += ["", "## Slices", ""]
         lines += [f"- **{part['id']}, {part['title']}:** {part['goal']} ({len(part['covers'])} criteria: {', '.join(part['covers'])})"
                   for part in design["slices"]]
-    elif design.get("one_slice_reason"):
-        lines += ["", f"**All criteria are built in one go**, although there are more than the usual limit: {design['one_slice_reason']}"]
     lines += ["", "## Shared interfaces", "", design["contracts"],
               "", "## Files", ""] + [f"- `{path}`" for path in design["files"]]
     lines += ["", "## Risks", ""] + ([f"- {risk}" for risk in design["risks"]] or ["None named"])
@@ -1418,42 +1438,81 @@ def correction_text(fix):
     return f" **Corrected by the orchestrator**, because: {fix['why']} The principal engineer wrote: {fix['asked']}" if "asked" in fix else ""
 
 
+def page_text(design):
+    """The part of the page that the orchestrator writes for the user: what they get, what they accept, what they decide."""
+    page = design["page"]
+    others = [option["name"] for option in design["options"] if option["name"] != design["recommended"]]
+    lines = [page["builds"], "", f"## Recommended: {design['recommended']}", "", page["why"]]
+    lines += ["", f"Compared with: {', '.join(others)}."] if others else []
+    lines += ["", "## What you accept", ""] + ([f"- {item}" for item in page["accepts"]] or ["The design names nothing."])
+    lines += ["", "## For you to decide", ""]
+    lines += [f"- **{each['question']}** Recommended: {each['recommended']} Otherwise: {each['otherwise']}" for each in page["decisions"]] \
+        or ["The design names nothing."]
+    if design.get("slices"):
+        lines += ["", "## Slices", "", "Built, verified and graded one after another. After each one you can stop with what works.", ""]
+        lines += [f"- **{part['id']}, {part['title']}:** {part['goal']} ({len(part['covers'])} criteria)" for part in design["slices"]]
+    elif design.get("one_slice_reason"):
+        lines += ["", f"**All criteria are built in one go**, although there are more than the usual limit: {design['one_slice_reason']}"]
+    return lines
+
+
 def review_text(r, design):
-    """What the user should know about the principal engineer's opinion of exactly this version."""
-    state, triggers = r.s["design"], "; ".join(REVIEW_TRIGGERS[trigger] for trigger in design["review_triggers"]) or "you asked for it"
-    review, folder = r.design_review(), (r.past_reviews() or [None])[-1]
+    """What the user should know about the principal engineer's opinion of exactly this version. Changes that were made as
+    asked are only counted here; where the two agents disagree, the user reads both."""
+    state, review, folder = r.s["design"], r.design_review(), (r.past_reviews() or [None])[-1]
     if not state["review"]:
         lines = ["Not run: nothing in the design called for it. You can ask for one."]
     elif review and review["verdict"] == "PASS":
-        lines = [f"Passed. Reason for the review: {triggers}."]
+        lines = ["Passed."]
     elif review and review["verdict"] == "FAIL":
         report = (r.dir / "design-review" / "report.md").read_text(encoding="utf-8")
         lines = ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
                  re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
     elif r.changes_made():
-        lines = [f"Passed with changes, which are in this version. Reason for the review: {triggers}."]
+        lines = ["Passed with changes, which are in this version."]
     elif review:
         lines = ["Passed with changes, but **they are not in this version yet.**"]
     else:
         lines = [f"**This version has not been reviewed.** The verdict on an earlier version was {state['review']['verdict']}"
                  + (f"; its report is {folder.relative_to(ROOT).as_posix()}/report.md" if folder else "")
                  + ". Choose `Principal engineer review` to have the changes since then reviewed."]
-    if r.fixes():
-        lines += ["", "Changes the principal engineer asked for. Each gets its own test:", ""]
-        lines += [f"- **{fix['id']}:** {fix['problem']} Change: {fix['change']} Test: {fix['check']}" + correction_text(fix) for fix in r.fixes()]
-    if design.get("dropped_fixes"):
-        lines += ["", "**Asked for by the principal engineer, but not done:**", ""]
-        lines += [f"- **{fix['id']}:** {fix['problem']} Not done, because: {drop['why']}" for drop in design["dropped_fixes"]
+    fixes, dropped = r.fixes(), design.get("dropped_fixes") or []
+    if fixes:
+        lines += ["", f"Changes they asked for: {len(fixes)}. Each gets its own test."]
+    if any("asked" in fix for fix in fixes):
+        lines += ["", "**Made in another way than they asked:**", ""] + [fix_text(fix) for fix in fixes if "asked" in fix]
+    if dropped:
+        lines += ["", "**Asked for, but not done:**", ""]
+        lines += [f"- **{fix['id']}:** {fix['problem']} Not done, because: {drop['why']}" for drop in dropped
                   for fix in state["fixes"] if fix["id"] == drop["id"]]
+    question = state["review"] and state["review"].get("for_user")
+    if question and state["review"]["requirements"] == digest(r.dir / "requirements.md"):
+        lines += ["", "**The principal engineer leaves this to you:**", "", question]
     return lines
 
 
+def fix_text(fix):
+    return f"- **{fix['id']}:** {fix['problem']} Change: {fix['change']} Test: {fix['check']}" + correction_text(fix)
+
+
 def design_page(r):
-    """What the user approves, built from design.json so nothing is left out or added on the way."""
+    """The one page that the user decides on. It names the file with everything else that they approve with it."""
     design = load_design(r)
-    lines = [f"# Design: {r.s['title']}", "", *design_text(design), "", "## Principal engineer review", "", *review_text(r, design)]
+    lines = [f"# Design: {r.s['title']}", "", *page_text(design), "", "## Principal engineer review", "", *review_text(r, design)]
     lines += ["", "## Your decision", "", f"To approve this version, choose Approve when asked, or type `{tool.WORDS['command']} approve`. "
-              "To change it, say what should be different."]
+              "That accepts the recommended answers above. To change something, say what should be different.", "",
+              f"Interfaces, files, risks, tests and the compared options are in {r.rel}/design-details.md. You approve them too."]
+    return "\n".join(lines) + "\n"
+
+
+def design_details(r):
+    """Everything the page leaves out, for whoever wants to check it."""
+    design = load_design(r)
+    lines = [f"# Design details: {r.s['title']}", "", "The page to decide on is design.md.", "", *design_text(design)]
+    if design["review_triggers"]:
+        lines += ["", "## Why it was reviewed", ""] + [f"- {REVIEW_TRIGGERS[trigger]}" for trigger in design["review_triggers"]]
+    if r.fixes():
+        lines += ["", "## Changes the principal engineer asked for", ""] + [fix_text(fix) for fix in r.fixes()]
     return "\n".join(lines) + "\n"
 
 
@@ -1474,7 +1533,7 @@ def cmd_design_ok(a):
     r = Run()
     r.check_builds()
     problems = design_problems(load_design(r))
-    problems += fix_answer_problems(r, load_design(r)) + slice_problems(r, load_design(r))
+    problems += page_problems(load_design(r)) + fix_answer_problems(r, load_design(r)) + slice_problems(r, load_design(r))
     if not criteria(r):
         problems.append("requirements.md has no acceptance criteria yet")
     review = r.design_review()
@@ -1496,12 +1555,19 @@ def cmd_design(a):
     r = Run()
     if not r.design_checked():
         raise Refused("there is no checked design yet. Run `factory.py next`.")
+    if page_problems(load_design(r)):  # a design from an older engine
+        raise Refused(f"the design has no page for the user yet. Launch {AGENT}orchestrator to add `page` to design.json and run `design-ok`")
     page = design_page(r)
     write_atomic(r.dir / "design.md", page)
+    write_atomic(r.dir / "design-details.md", design_details(r))
     r.s["design"]["shown"] = r.design_hash()
     r.save()
     print(page)
     print(f"Also in {r.rel}/design.md")
+
+
+def whole_text(design):
+    return (page_text(design) if design.get("page") else []) + ["", *design_text(design)]
 
 
 def cmd_design_changes(a):
@@ -1515,7 +1581,7 @@ def cmd_design_changes(a):
     print(f"Verdict of the last review: {r.s['design']['review']['verdict']}. Its report: {shown}/report.md")
     for name, before, after in (
             ("requirements.md", *(path.read_text(encoding="utf-8").splitlines() for path in (folder / "requirements.md", r.dir / "requirements.md"))),
-            ("design.json as text", *("\n".join(design_text(design)).splitlines() for design in (load(folder / "design.json"), load_design(r))))):
+            ("design.json as text", *("\n".join(whole_text(design)).splitlines() for design in (load(folder / "design.json"), load_design(r))))):
         diff = list(difflib.unified_diff(before, after, "reviewed", "now", lineterm="", n=2))
         print(f"\n## {name}\n\n" + ("\n".join(diff) or "Not changed."))
     answers = [f"- {fix['id']}: {fix['change']}{correction_text(fix)}" for fix in r.fixes() if "asked" in fix]
@@ -1560,11 +1626,18 @@ def record_design_review(r, verdict, because):
         known += [{"id": f"F{number}", **fix} for number, fix in enumerate(fixes, len(known) + 1)]
         save(r.dir / "fixes.json", {"fixes": known})
     keep_review(r)
-    state["review"] = {"design": design, "requirements": digest(r.dir / "requirements.md"), "verdict": verdict, "at": now()}
+    state["review"] = {"design": design, "requirements": digest(r.dir / "requirements.md"), "verdict": verdict, "at": now(),
+                       "for_user": report_section(r.dir / "design-review" / "report.md", "For your decision")}
     state["review_requested"] = False
     r.save()
     r.log("verdict", who="design-review", verdict=verdict, design=design, **({"because": because} if verdict == "FAIL" else {}))
     print(f"design review: {verdict} recorded for design {design}")
+
+
+def report_section(path, title):
+    """The text under a heading of a report, without the heading, or an empty string."""
+    found = re.search(rf"^(#+)\s*{re.escape(title)}\s*$\n(.*?)(?=^#+\s|\Z)", path.read_text(encoding="utf-8"), re.M | re.S | re.I)
+    return found.group(2).strip() if found else ""
 
 
 def keep_review(r):

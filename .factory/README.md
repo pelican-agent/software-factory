@@ -16,7 +16,7 @@ It asks its questions and shows you the design to approve, then runs alone and l
 | Stage | Who | Output in `.factory/runs/<id>/` |
 |---|---|---|
 | Requirements | main session | `requirements.md` |
-| Design | `factory-orchestrator` | `design.json`, `design.md` |
+| Design | `factory-orchestrator` | `design.json`, `design.md` (the page you approve), `design-details.md` |
 | Design review, when it matters | `factory-principal-engineer` | `design-review/report.md`, `fixes.json`; earlier versions in `reviews/` |
 | Approval | you | recorded by a hook |
 | Tasks and evals | `factory-orchestrator` | `plan.json`, `evals.json`, `evals/` |
