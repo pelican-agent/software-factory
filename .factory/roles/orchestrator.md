@@ -20,6 +20,12 @@ Aim for the best design for this repo, not the simplest or the most general by d
 
 ```json
 {
+  "page": {
+    "builds": "what gets built and what a person can do with it",
+    "why": "why this option wins, in one or two sentences",
+    "accepts": ["a limit, cost, risk or untested point the user accepts by approving"],
+    "decisions": [{"question": "what only the user can decide", "recommended": "your answer and why", "otherwise": "what changes if they choose differently"}]
+  },
   "problem": "what has to change and why, in the user's terms",
   "options": [
     {
@@ -46,6 +52,9 @@ Aim for the best design for this repo, not the simplest or the most general by d
 }
 ```
 
+- **`page` is what the user reads before they approve.** Write it last, for someone who has not seen the code: no file names, no identifiers, no `AC` numbers. Together with the titles and goals of the slices it may have 500 words; a small change needs 50.
+  - `accepts` names everything they would be annoyed to find out later: what it costs to run, what is lost in a failure, what stays unproven until real use, what the request asked for in another way, each exception to a criterion. Never leave one out to save words. Put details in `risks`.
+  - `decisions` holds only what needs the user: money, legal rules, what the product should do. Decide technical questions yourself. The design is built on your recommended answers. An empty list is normal.
 - Added structure (an abstraction, setting, layer, dependency) must answer a need you can point at in the repo or the request. Equally, reject a simple design that would clearly be reworked soon.
 - Look for signs of multi-tenancy, such as tenant ids or organization models, before you decide it doesn't matter. If it is unclear and would change the design, say so under `risks` so the user sees it.
 - `review_triggers` calls in a principal engineer. List every one that applies: `data_migration`, `shared_interface`, `new_dependency_or_layer`, `security`, `close_or_irreversible`, `user_requested`.
@@ -57,7 +66,7 @@ Aim for the best design for this repo, not the simplest or the most general by d
   Put every criterion in exactly one slice, the riskiest and most useful ones first. Each slice must work and be testable end to end without the later ones, so cut by what a person can do and not by layer. Ten to twenty criteria is a good size.
 
   The design then holds only what the user has to decide and what two or more slices share: the option, the parts and their limits, the shared data and interfaces, the risks. The details of one slice come with its plan. Keep the whole design under about 3,000 words.
-- Match the length to the change. A small fix needs one option and a few short lines. The user reads all of it, so write plainly.
+- Match the length to the change. A small fix needs one option and a few short lines. The rest of the design is for the engineers and is in a details file that the user can open.
 
 Finish with `{{engine}} design-ok`, and reply with the recommendation in two sentences. If you were sent back with the user's wishes or a failed review, change the design or say in `reason` why not, then run `design-ok` again.
 

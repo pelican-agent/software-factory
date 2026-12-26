@@ -137,7 +137,7 @@ flowchart LR
 | Stage | Who | What |
 |---|---|---|
 | Requirements | your session | Reads the request, asks once, writes acceptance criteria |
-| Design | orchestrator | Compares the realistic options and recommends one |
+| Design | orchestrator | Compares the realistic options, recommends one and sums it up on one page for you |
 | Design review | principal engineer | Only for risky or close decisions, or when you ask. Decides the technical trade-offs and writes down each change, which then gets its own test |
 | **Approval** | **you** | Approve, change or stop, by clicking or by typing `/factory approve` |
 | Plan and evals | orchestrator | Splits the work and writes the evals |

@@ -95,7 +95,8 @@ class Size(SliceTest):
                 self.run_file("design.json", {**self.small_design(), "slices": slices})
                 self.refused("design-ok", because=because)
         self.design(slices=SLICES)
-        self.assertIn("- **S1, part S1:** S1 works. (2 criteria: AC1, AC2)", self.factory("design"))
+        self.assertIn("- **S1, part S1:** S1 works. (2 criteria)", self.factory("design"))
+        self.assertIn("(2 criteria: AC1, AC2)", (self.run_dir / "design-details.md").read_text())
 
     def test_a_run_from_an_older_engine_has_no_limit(self):
         self.begin()

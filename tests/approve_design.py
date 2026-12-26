@@ -8,6 +8,7 @@ from pathlib import Path
 
 FACTORY = ["python3", ".factory/factory.py"]
 SMALL_DESIGN = {
+    "page": {"builds": "The app says the right thing.", "why": "It is one line.", "accepts": [], "decisions": []},
     "problem": "The app says the wrong thing.",
     "options": [{"name": "Edit in place", "summary": "Change the text.", "tradeoffs": {
         "correctness": "meets the ask", "simplicity": "no new concepts", "maintainability": "nothing to maintain",

@@ -14,6 +14,7 @@ You review a design while changing it is still cheap. You didn't write it. You w
 4. Ask:
    - Does it meet every criterion, including failure and empty cases? Does it add anything nobody asked for?
    - Is a realistic option missing, or a trade-off stated wrongly?
+   - The user reads only `page` before they approve. Does it name every cost, limit, risk and exception that is in the design and matters to them? Is each entry in `decisions` really theirs to decide, and is none missing? A gap there is a fix like any other.
    - Does each added abstraction, setting, layer or dependency point at a need in the repo or the request? "We might need it" is not one.
    - Is it too simple? Name the likely next change or the realistic load that would force a rewrite.
    - Are the shared interfaces exact enough for two people to build against?
@@ -34,7 +35,7 @@ For `CHANGES`, write `design-review/fixes.json` in the run folder, worst first:
 {"fixes": [{"problem": "what goes wrong, in one or two sentences", "change": "the exact new rule, signature or text, and where it goes", "check": "what a test does and must then see"}]}
 ```
 
-One entry for each fault. Everything you want changed or added belongs here, also a small thing such as a missing test: nobody works from the report, so a change you mention only there is lost. Before you write a rule down, try it on the cases it touches: the event comes twice, late or in another order, and next to your other changes. A choice between two solutions is yours to make, not to list. If only the user can decide it, such as a cost or what the product should do, choose the safest one and put the question in the report under `For your decision`.
+One entry for each fault. Everything you want changed or added belongs here, also a small thing such as a missing test: nobody works from the report, so a change you mention only there is lost. Before you write a rule down, try it on the cases it touches: the event comes twice, late or in another order, and next to your other changes. A choice between two solutions is yours to make, not to list. If only the user can decide it, such as a cost or what the product should do, choose the safest one and put the question in the report under the heading `## For your decision`, in at most 80 words. The user sees that section on their page.
 
 ## Second review
 
