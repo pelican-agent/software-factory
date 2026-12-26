@@ -205,8 +205,9 @@ def writes_sql(inputs):
     return any(isinstance(value, str) and SQL_WRITE.search(value) for value in inputs.values())
 
 
-def connector_problem(event):
-    if not only_reads(event.operation):
+def connector_problem(event, run):
+    may_post = run.s.get("progress_tools", []) if run and not event.from_agent else []
+    if not only_reads(event.operation) and event.tool_name not in may_post:
         return (f"{event.tool_name} may change something outside this repo. During a factory run connectors are read-only. "
                 "Put what you wanted to do in the final summary for the user.")
     if writes_sql(event.inputs):
@@ -297,7 +298,7 @@ def edit_problem(event, path, run):
 def problem_with(event, run):
     """Why this tool call is refused, or None. `run` is None when a factory agent acts without a run."""
     if event.action == "connector":
-        return connector_problem(event)
+        return connector_problem(event, run)
     if event.action == "shell":
         return shell_problem(event)
     if event.action == "question" and event.inputs.get("answers"):

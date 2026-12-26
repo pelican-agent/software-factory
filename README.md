@@ -137,7 +137,7 @@ flowchart LR
 | Stage | Who | What |
 |---|---|---|
 | Requirements | your session | Reads the request, asks once, writes acceptance criteria |
-| Design | orchestrator | Compares the realistic options, recommends one and sums it up on one page for you |
+| Design | orchestrator | Compares the realistic options, looks for the way each one fails, recommends one and sums it up on one page for you |
 | Design review | principal engineer | Only for risky or close decisions, or when you ask. Decides the technical trade-offs and writes down each change, which then gets its own test |
 | **Approval** | **you** | Approve, change or stop, by clicking or by typing `/factory approve` |
 | Plan and evals | orchestrator | Splits the work and writes the evals |
@@ -170,7 +170,7 @@ Only Postgres is supported so far. See the [file format](.factory/README.md#pers
 
 The engine and hooks enforce these, whatever an agent says:
 
-- No agent can commit, push, publish, deploy or write through a connector. Only the engine commits, after every check has passed, and only if you typed `--commit` or `--push`.
+- No agent can commit, push, publish, deploy or write through a connector. The one exception: the main session may post to a progress channel that you name. Only the engine commits, after every check has passed, and only if you typed `--commit` or `--push`.
 - No plan, evals or code before you approve the design. Changing the design needs your approval again.
 - No build while a change the principal engineer asked for has no eval, unless the design you approved drops it and says why. A change that was corrected is shown with both versions.
 - Workers can't edit files outside their task.
@@ -184,7 +184,7 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 
 ## Configuration
 
-`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers, repair rounds, and the number of criteria above which a request is built in slices.
+`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers, repair rounds, the number of criteria above which a request is built in slices, and one channel for progress messages if you want one.
 
 The agents that design, verify and grade run on `opus`, which is always the latest Opus. Workers use your session's model, and the rest use `sonnet`. To see or change that, ask in a session where the factory is installed, or with an attached copy run:
 

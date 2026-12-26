@@ -24,13 +24,16 @@ Write the design, the tasks and the eval descriptions so that nobody can misread
 
 ## First visit: design.json
 
-Aim for the best design for this repo, not the simplest or the most general by default. Compare the realistic options, usually two or three, on what they cost and what they buy, then decide.
+Aim for the best design for this repo, not the simplest or the most general by default. Compare the realistic options, usually two or three, on what they cost and what they buy.
+
+Try to break each option before you choose one. Imagine it was built and had to be thrown away half a year later: what went wrong? Look for the answer in the code, the documentation of what it relies on, the load and the people who operate it, not in general worries that fit every design. Write that as `fails_when`, for your favourite as strictly as for the others. Only then recommend one. If you can't say what would make another option better (`better_if`), you haven't understood it yet. If the likely failure of your favourite is worse than that of another one, change the recommendation.
 
 ```json
 {
   "page": {
     "builds": "what gets built and what a person can do with it",
-    "why": "why this option wins, in one or two sentences",
+    "why": "why this option, and what it gives up, in one or two sentences",
+    "could_fail": [{"how": "how this choice could turn out wrong, and why that is realistic here", "sign": "what would show it first, and what you would do then"}],
     "accepts": ["a limit, cost, risk or untested point the user accepts by approving"],
     "decisions": [{"question": "what only the user can decide", "recommended": "your answer and why", "otherwise": "what changes if they choose differently"}]
   },
@@ -46,7 +49,9 @@ Aim for the best design for this repo, not the simplest or the most general by d
         "scalability": "does it hold at the load this repo can realistically expect",
         "multi_tenancy": "only if the repo is or is becoming multi-tenant: how tenants' data stays apart",
         "cost": "effort, migration and rollback"
-      }
+      },
+      "fails_when": "the most likely way this option goes wrong here, with the evidence",
+      "better_if": "not for the recommended one: what would have to be true for this option to beat it"
     }
   ],
   "single_option_reason": "only with one option: why no other is realistic",
@@ -62,6 +67,7 @@ Aim for the best design for this repo, not the simplest or the most general by d
 
 - **`page` is what the user reads before they approve.** Write it last, for someone who has not seen the code: no file names, no identifiers, no `AC` numbers. Together with the titles and goals of the slices it may have 500 words; a small change needs 50.
   - `accepts` names everything they would be annoyed to find out later: what it costs to run, what is lost in a failure, what stays unproven until real use, what the request asked for in another way, each exception to a criterion. Never leave one out to save words. Put details in `risks`.
+  - `could_fail` holds the one to three strongest reasons against your own recommendation, as an honest opponent would put them. "It could have bugs" is not one. If a test can show one early, put that test in `test_approach`, and with slices in the first slice.
   - `decisions` holds only what needs the user: money, legal rules, what the product should do. Decide technical questions yourself. The design is built on your recommended answers. An empty list is normal.
 - Added structure (an abstraction, setting, layer, dependency) must answer a need you can point at in the repo or the request. Equally, reject a simple design that would clearly be reworked soon.
 - Look for signs of multi-tenancy, such as tenant ids or organization models, before you decide it doesn't matter. If it is unclear and would change the design, say so under `risks` so the user sees it.

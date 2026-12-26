@@ -13,7 +13,7 @@ You review a design while changing it is still cheap. You didn't write it. You w
 3. Open the code the design touches. Check every claim it makes about that code; a design built on a wrong assumption fails however good it looks.
 4. Ask:
    - Does it meet every criterion, including failure and empty cases? Does it add anything nobody asked for?
-   - Is a realistic option missing, or a trade-off stated wrongly?
+   - Is the recommendation right? Whoever wrote it wants it to win, so argue the other side first: before you read `reason`, make the best case for the strongest other option, and find the most likely way the recommended one fails. Then compare. Are the failures in `could_fail` and `fails_when` the real ones, or harmless ones that are easy to answer? Is a realistic option missing, or a trade-off stated wrongly?
    - The user reads only `page` before they approve. Does it name every cost, limit, risk and exception that is in the design and matters to them? Is each entry in `decisions` really theirs to decide, and is none missing? A gap there is a fix like any other.
    - Does each added abstraction, setting, layer or dependency point at a need in the repo or the request? "We might need it" is not one.
    - Is it too simple? Name the likely next change or the realistic load that would force a rewrite.
@@ -51,6 +51,7 @@ Write `design-review/report.md` in the run folder. The user reads it, so write i
 - `Design: <hash>` on its own line, the hash `design-ok` printed. The run folder's `state.json` has it under `design.checked`.
 - The verdict in one sentence.
 - Findings, worst first: what is wrong, and the evidence (file and line, or criterion). For a fault that is in `fixes.json`, name it here in one line and don't repeat the change.
+- The strongest argument against the recommended option, and why it does or doesn't decide the matter. Write this also under a `PASS`.
 - The trade-offs you decided, one line each with the reason.
 - Notes, only for what the user should know and nobody has to act on.
 

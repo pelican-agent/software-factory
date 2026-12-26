@@ -377,6 +377,7 @@ class Page(DesignTest):
     """The user approves one short page; everything else is in a file beside it."""
 
     PAGE = {"builds": "Orders can be exported.", "why": "It reuses the list.", "accepts": ["Exports over 1 GB fail."],
+            "could_fail": [{"how": "The list leaves out old orders.", "sign": "Totals differ from the accounts."}],
             "decisions": [{"question": "Who may export?", "recommended": "Only the owner.", "otherwise": "Staff see all prices."}]}
 
     def test_it_has_what_the_user_decides_on_and_nothing_else(self):
@@ -395,12 +396,27 @@ class Page(DesignTest):
         design = json.loads((self.run_dir / "design.json").read_text())
         for page, because in ((None, "needs `page`"), ({**self.PAGE, "why": ""}, "needs `page`"), ({**self.PAGE, "accepts": "x"}, "`page.accepts`"),
                               ({**self.PAGE, "accepts": [""]}, "`page.accepts`"), ({**self.PAGE, "decisions": [{"question": "x"}]}, "`page.decisions`"),
-                              ({**self.PAGE, "decisions": None}, "`page.decisions`"), ({**self.PAGE, "builds": "word " * 501}, "the limit is 500")):
+                              ({**self.PAGE, "decisions": None}, "`page.decisions`"), ({**self.PAGE, "could_fail": []}, "was not examined"),
+                              ({**self.PAGE, "could_fail": [{"how": "x"}]}, "was not examined"), ({**self.PAGE, "builds": "word " * 501}, "the limit is 500")):
             with self.subTest(because):
                 self.run_file("design.json", {**design, "page": page})
                 self.refused("design-ok", because=because)
         self.run_file("design.json", {**design, "page": {**self.PAGE, "builds": "word " * 470}})
         self.factory("design-ok")
+
+    def test_the_page_argues_against_the_recommendation(self):
+        self.design()
+        first = json.loads((self.run_dir / "design.json").read_text())["options"][0]
+        other = {**first, "name": "New service", "fails_when": "nobody operates it"}
+        self.run_file("design.json", {**json.loads((self.run_dir / "design.json").read_text()), "options": [first, other], "page": self.PAGE})
+        self.refused("design-ok", because="'New service' needs `better_if`")
+        self.run_file("design.json", {**json.loads((self.run_dir / "design.json").read_text()), "options": [{**first, "fails_when": " "}]})
+        self.refused("design-ok", because="'Edit in place' needs `fails_when`")
+        self.design(options=[first, {**other, "better_if": "Ten teams need it."}], page=self.PAGE)
+        page = self.factory("design")
+        self.assertIn("## How this could fail\n\n- The list leaves out old orders. First sign: Totals differ from the accounts.", page)
+        self.assertIn("## When another option would be better\n\n- **New service:** Ten teams need it.", page)
+        self.assertIn("- **Fails when:** nobody operates it", (self.run_dir / "design-details.md").read_text())
 
     def test_a_design_from_an_older_engine_gets_a_page_first(self):
         self.design()
