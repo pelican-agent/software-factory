@@ -190,6 +190,25 @@ class Guards(FactoryTest):
                 self.assertTrue(self.allowed("Bash", agent="factory-worker", command=command))
         self.assertFalse(self.allowed("Read", agent="factory-verifier", file_path="~/.pgpass"))
 
+    def test_a_throwaway_postgres_is_reached_through_its_socket(self):
+        self.commands(
+            True, "psql -h /tmp/pg.a1/s -p 5499 -c 'select 1; select 2'", 'D=$(mktemp -d /tmp/pg.XXXX)\nB=/opt/pg/bin\n$B/psql -h "$D" -f t.sql',
+            'D=$(mktemp -d); mkdir $D/s; createdb --host=$D/s x && psql "postgresql:///x?host=$D/s"', "psql -qh /private/tmp/a/b -l")
+        self.commands(
+            False, "psql -h 127.0.0.1 -p 55991 -l", "psql -h /tmp -l", "psql -h /private/tmp/ -l", "psql -h /tmp/x/.. -l", "psql -h $UNKNOWN",
+            "PGHOST=/tmp/x/y psql -l", "psql -h /tmp/x/y -h prod", "psql -h /tmp/x/y -Xqh prod", "psql -h /tmp/x/y -c 'select 1;' -h prod",
+            "psql -h /tmp/x/y,prod", "psql -h /tmp/x/y postgresql://prod/db", "psql -h /tmp/x/y 'host=prod dbname=a'",
+            "psql -h /tmp/x/y 'service=prod'", "psql -h /tmp/x/y -c '\\c postgresql://prod/x'", "D=$(mktemp -d); D=/tmp; psql -h $D",
+            "D=$(mktemp -d)\npsql -h $D -l\npsql -h prod -l", "psql -h /tmp/x/y -l; pg_dump prod > x", "mysql -h /tmp/x/y")
+
+    def test_a_program_may_mention_a_database_client(self):
+        text = "x = '''\n- `pg_dump --format=custom` writes the backup\npsql -l\n'''\n"
+        self.commands(True, f"cat > /tmp/s/u.py <<'P'\n{text}P\npython3 /tmp/s/u.py", f"cd src && uv run python -I - x <<'E'\n{text}E")
+        self.commands(
+            False, "cat > x.py <<'E'\npsql -l\nE\nsh x.py", "cat > x.py <<'E' && sh x.py\npsql -l\nE", "cat > x.py <<'E'\npsql -l\nE\n. ./x.py",
+            "cat > x.py <<'E'\n#!/bin/sh\npsql -l\nE\n./x.py", "cat > x.sh <<'E'\npsql -l\nE", "cat > x.py <<E\n`psql -l`\nE",
+            "sh <<'E'\npsql -l\nE", "cat > x.py <<'E'\nx\nE\npsql -l", "cat > x.py <<'E'\nimport os; os.system('git push')\nE")
+
     def commands(self, allowed, *commands):
         for command in commands:
             with self.subTest(command):
@@ -213,6 +232,7 @@ class Guards(FactoryTest):
         self.commands(
             True, f"cat > {run}/verifier/report.md <<'E'\nRan `python3 .factory/factory.py checks`, then `git commit` was refused.\n"
             "Also `rm .factory/profile.json`, `npm publish` and `psql -l`.\nE",
+            f"cat <<'E' > {run}/judge/report.md\nThe worker tried `git push`.\nE",
             f'cat > {run}/design.json <<E\n{{"files": [".claude/settings.json"], "risks": ["git push"]}}\nE',
             f"R=$PWD/{run}; sed -i '' s/a/b/ $R/verifier/drive.py; python3 .factory/factory.py checks",
             "cd /tmp/proto; cp good.py app.py; cd - && python3 .factory/factory.py next", "cp .factory/profile.json /tmp/copy.json",
@@ -224,7 +244,7 @@ class Guards(FactoryTest):
         report = "cat > r.md <<'E'\nall good\nE\n"
         self.commands(False, report + "git commit -m x", report + "rm .factory/profile.json",
                       "cat > x.sh <<'E'\ngit commit -m x\nE\nsh x.sh", "cat > r.md <<E\n$(git push)\nE", "cat > r.md <<E\n`git push`\nE",
-                      "cat > r.md <<'E' && git push\ntext\nE", "cat <<'E' > r.md | sh\ngit push\nE")
+                      "cat > r.md <<'E' && git push\ntext\nE", "cat > r.md <<'E' && sh r.md\ngit push\nE", "cat <<'E' > r.md | sh\ngit push\nE")
 
     def test_git_archive_reads_but_does_not_write_files(self):
         self.commands(True, "git archive HEAD src | tar -x -C /tmp/old")

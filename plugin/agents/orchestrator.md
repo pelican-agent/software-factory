@@ -60,7 +60,15 @@ Aim for the best design for this repo, not the simplest or the most general by d
 - If the run has personalised tests (`flows.names` in `state.json`), read them in `.factory/flows/`. They must pass on the finished code and can't change during the run. If the request makes one outdated, say so under `risks`.
 - Match the length to the change. A small fix needs one option and a few short lines. The user reads all of it, so write plainly.
 
-Finish with `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" design-ok`, and reply with the recommendation in two sentences. If you were sent back with a review or the user's wishes, change the design or say in `reason` why not, then run `design-ok` again.
+Finish with `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" design-ok`, and reply with the recommendation in two sentences. If you were sent back with the user's wishes or a failed review, change the design or say in `reason` why not, then run `design-ok` again.
+
+`fixes.json` in the run folder holds the changes the principal engineer decided. They are binding, but they can be wrong. For each one:
+
+- Check it against the code, the documentation it relies on, the other fixes and the rest of the design: what does it do if the event comes twice, late or in another order? Put it in as written if it holds, in every place it touches. Correct sentences elsewhere that now disagree with it, and change nothing else.
+- If it would cause a wrong result, put in the smallest correction and add `"corrected_fixes": [{"id": "F1", "change": "the corrected rule or text", "why": "what the first version would have done wrong, with the evidence"}]` to `design.json`, with a new `check` if the old one no longer fits. The principal engineer then looks at it if a review is left. Never change a fix without naming it here.
+- If it contradicts the user's words, or a later change replaced it, leave it out and add `"dropped_fixes": [{"id": "F1", "why": "..."}]`.
+
+The user sees each correction and each dropped fix, with your reason, before they approve.
 
 ## Second visit: plan.json
 
@@ -109,6 +117,7 @@ Turn the approved design into tasks that separate workers can finish without tal
 - End-to-end evals drive the real entry point: the built CLI, a running server, a real request. Never contact a live or production system and never use real credentials; stub the network.
 - If the language needs tests inside its source tree, have the command copy the file in, run it and remove it, so the repo ends as it started.
 - Prefer commands. Use a rubric only for what a command can't decide.
+- If the run folder has `fixes.json`, each change in it that the design didn't drop needs an eval that does its `check`, or your corrected one, and names its id under `covers`, such as `["AC3", "F1"]`.
 - Workers can't see the evals. Don't mention them in plan.json.
 
 Finish with `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" plan-ok`. It runs the evals before the work and rejects a suite that already passes. Fix what it reports until it accepts.

@@ -71,10 +71,13 @@ def relative_to_root(path, working_folder):
         return None
 
 
+def temp_folders():
+    return {os.path.realpath(folder) for folder in ("/tmp", "/private/tmp", tempfile.gettempdir())}
+
+
 def in_temp(path):
     path = os.path.realpath(os.path.expanduser(path))
-    folders = {os.path.realpath(folder) for folder in ("/tmp", "/private/tmp", tempfile.gettempdir())}
-    return any(path.startswith(folder + "/") for folder in folders)
+    return any(path.startswith(folder + "/") for folder in temp_folders())
 
 
 def in_other_checkout(path):

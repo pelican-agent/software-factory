@@ -2,6 +2,20 @@
 
 Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The design review comes to an end. The principal engineer can pass a design with changes: they decide each solution, the orchestrator puts it in the design, and the plan is refused until every change has an eval. If a solution turns out to be wrong, the orchestrator corrects it on the record: the principal engineer checks the correction if a review is left, and you see both versions with the reason. A design fails only if another option should be built or a criterion can't be met. A second review looks only at what changed, and after two reviews you decide. You can still ask for another one.
+- A run keeps every reviewed version of the design with its report, in `reviews/` in the run folder. `factory.py design-changes` shows what changed since the last one.
+- The design page says when the version you see has not been reviewed, and lists changes that were asked for but left out.
+
+### Fixed
+
+- Agents may use `psql` and the other Postgres clients on a throwaway server of their own, through its socket in a new temporary folder. Other databases stay off limits, also on a local port, which can be a tunnel.
+- Writing a Python script or another program that only mentions a database client is no longer refused.
+- Asking for another review of a version that was already reviewed did nothing.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

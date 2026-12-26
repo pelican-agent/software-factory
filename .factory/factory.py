@@ -11,11 +11,13 @@ may do what is in `guard.py`. Run `python3 .factory/factory.py --help` for the c
 """
 import argparse
 import datetime as dt
+import difflib
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,6 +68,10 @@ REVIEW_TRIGGERS = {
     "close_or_irreversible": "options are close, or hard to reverse later",
     "user_requested": "the user asked for it",
 }
+# Reviews of one design before the user decides. The first reads all of it, the second what changed since.
+MAX_DESIGN_REVIEWS = 2
+# What a principal engineer may fail a design for. Every other fault has a fix they can write down, and that is `CHANGES`.
+FAIL_REASONS = {"wrong-option": "another option should be built", "unmet-criterion": "no change to this option meets a criterion"}
 SNAPSHOT = FDIR / "snapshot.git"
 # Used only when the folder has no git; its own .gitignore files count too.
 SNAPSHOT_IGNORE = [".DS_Store", ".env", ".env.*", "!.env.example", "*.pem", "*.key", "*.log", "*.rdb", "*.sqlite",
@@ -325,9 +331,38 @@ class Run:
         review = self.s["design"]["review"]
         return review if review and review["design"] == self.design_hash() else None
 
+    def design_reviews_done(self):
+        """Reviews since the user last approved a design. Counted from the log, so a run from an older engine counts too."""
+        done = 0
+        for event in self.events("verdict", "design_approved"):
+            done = 0 if event["event"] == "design_approved" else done + (event["who"] == "design-review")
+        return done
+
+    def changes_made(self):
+        """Whether this version only adds the changes that the principal engineer passed the design with."""
+        return self.s["design"].get("answered") == self.design_hash()
+
     def design_review_due(self):
+        state = self.s["design"]
+        if state["review_requested"]:
+            return True
+        if self.design_review() or self.changes_made():
+            return False
+        wanted = load_design(self).get("review_triggers") or state["review"]
+        return bool(wanted) and self.design_reviews_done() < MAX_DESIGN_REVIEWS
+
+    def past_reviews(self):
+        """The folders with each reviewed version and its report, oldest first."""
+        return sorted((self.dir / "reviews").glob("[0-9]*"), key=lambda folder: int(folder.name))
+
+    def fixes(self):
+        """The changes the principal engineer asked for, as the design makes them: corrected where it says so, and
+        without those it drops. The user sees both. A corrected one keeps the first wording as `asked`."""
         design = load_design(self)
-        return bool(design.get("review_triggers") or self.s["design"]["review_requested"]) and not self.design_review()
+        dropped = {drop["id"] for drop in design.get("dropped_fixes") or []}
+        corrected = {correction["id"]: correction for correction in design.get("corrected_fixes") or []}
+        return [{**fix, **corrected[fix["id"]], "asked": fix["change"]} if fix["id"] in corrected else fix
+                for fix in self.s["design"].get("fixes", []) if fix["id"] not in dropped]
 
     def design_checked(self):
         return self.s["design"]["checked"] == self.design_hash()
@@ -1133,7 +1168,7 @@ def cmd_start(a):
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
         "logs": {"names": log_names, "record": None, "skipped": False} if log_names else None,
-        "design": {"checked": None, "review": None, "review_requested": False, "sent_back": 0, "shown": None, "approved": None},
+        "design": {"checked": None, "review": None, "review_requested": False, "answered": None, "fixes": [], "shown": None, "approved": None},
         "tasks": {}, "records": {}, "checks": None, "evals": None, "amendments": [], "waiting": None})
     write_atomic(d / "session", a.session or "")
     write_atomic(ACTIVE, rid)
@@ -1267,15 +1302,33 @@ def design_problems(design):
     return problems
 
 
+def fix_answer_problems(r, design):
+    """Check what the design says about the changes in fixes.json that it doesn't make as they were written."""
+    known, answered, problems = [fix["id"] for fix in r.s["design"].get("fixes", [])], [], []
+    for key, needed, example in (("dropped_fixes", ("id", "why"), '{"id": "F1", "why": "..."}'),
+                                 ("corrected_fixes", ("id", "change", "why"), '{"id": "F1", "change": "the corrected text", "why": "..."}')):
+        answers = design.get(key) or []
+        if not isinstance(answers, list) or not all(isinstance(answer, dict) and filled(answer, *needed)
+                                                    and ("check" not in answer or filled(answer, "check")) for answer in answers):
+            problems.append(f"`{key}` must look like [{example}]")
+            continue
+        problems += [f"`{key}` names {answer['id']}, which is not in fixes.json" for answer in answers if answer["id"] not in known]
+        answered += [answer["id"] for answer in answers]
+    return problems + [f"name {fix} only once in `dropped_fixes` and `corrected_fixes`" for fix in known if answered.count(fix) > 1]
+
+
+def filled(record, *keys):
+    return all(isinstance(record.get(key), str) and record[key].strip() for key in keys)
+
+
 def approval_question(r):
     """The exact words the approval hook looks for, tied to this version of the design."""
     return f"Approve this design? [design {r.design_hash()}]"
 
 
-def design_page(r):
-    """What the user approves, built from design.json so nothing is left out or added on the way."""
-    design, review = load_design(r), r.design_review()
-    lines = [f"# Design: {r.s['title']}", "", design["problem"], "", "## Options"]
+def design_text(design):
+    """The design as a page of text. Two versions of it can be compared line by line, which design.json can't."""
+    lines = [design["problem"], "", "## Options"]
     for option in design["options"]:
         lines += ["", f"### {option['name']}" + (" (recommended)" if option["name"] == design["recommended"] else ""),
                   "", option["summary"], ""]
@@ -1285,32 +1338,81 @@ def design_page(r):
     lines += ["", "## Why this one", "", design["reason"], "", "## Shared interfaces", "", design["contracts"],
               "", "## Files", ""] + [f"- `{path}`" for path in design["files"]]
     lines += ["", "## Risks", ""] + ([f"- {risk}" for risk in design["risks"]] or ["None named"])
-    lines += ["", "## How it will be tested", "", design["test_approach"], "", "## Principal engineer review", ""]
-    triggers = "; ".join(REVIEW_TRIGGERS[trigger] for trigger in design["review_triggers"]) or "you asked for it"
-    if not review:
-        lines += ["Not run: nothing in the design called for it. You can ask for one."]
-    elif review["verdict"] == "PASS":
-        lines += [f"Passed. Reason for the review: {triggers}."]
-    else:
+    return lines + ["", "## How it will be tested", "", design["test_approach"]]
+
+
+def correction_text(fix):
+    return f" **Corrected by the orchestrator**, because: {fix['why']} The principal engineer wrote: {fix['asked']}" if "asked" in fix else ""
+
+
+def review_text(r, design):
+    """What the user should know about the principal engineer's opinion of exactly this version."""
+    state, triggers = r.s["design"], "; ".join(REVIEW_TRIGGERS[trigger] for trigger in design["review_triggers"]) or "you asked for it"
+    review, folder = r.design_review(), (r.past_reviews() or [None])[-1]
+    if not state["review"]:
+        lines = ["Not run: nothing in the design called for it. You can ask for one."]
+    elif review and review["verdict"] == "PASS":
+        lines = [f"Passed. Reason for the review: {triggers}."]
+    elif review and review["verdict"] == "FAIL":
         report = (r.dir / "design-review" / "report.md").read_text(encoding="utf-8")
-        lines += ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
-                  re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
+        lines = ["**Not settled. The principal engineer still disagrees, so this is your decision:**", "",
+                 re.sub(r"^Design:.*\n?", "", report, flags=re.M).strip()]
+    elif r.changes_made():
+        lines = [f"Passed with changes, which are in this version. Reason for the review: {triggers}."]
+    elif review:
+        lines = ["Passed with changes, but **they are not in this version yet.**"]
+    else:
+        lines = [f"**This version has not been reviewed.** The verdict on an earlier version was {state['review']['verdict']}"
+                 + (f"; its report is {folder.relative_to(ROOT).as_posix()}/report.md" if folder else "")
+                 + ". Choose `Principal engineer review` to have the changes since then reviewed."]
+    if r.fixes():
+        lines += ["", "Changes the principal engineer asked for. Each gets its own test:", ""]
+        lines += [f"- **{fix['id']}:** {fix['problem']} Change: {fix['change']} Test: {fix['check']}" + correction_text(fix) for fix in r.fixes()]
+    if design.get("dropped_fixes"):
+        lines += ["", "**Asked for by the principal engineer, but not done:**", ""]
+        lines += [f"- **{fix['id']}:** {fix['problem']} Not done, because: {drop['why']}" for drop in design["dropped_fixes"]
+                  for fix in state["fixes"] if fix["id"] == drop["id"]]
+    return lines
+
+
+def design_page(r):
+    """What the user approves, built from design.json so nothing is left out or added on the way."""
+    design = load_design(r)
+    lines = [f"# Design: {r.s['title']}", "", *design_text(design), "", "## Principal engineer review", "", *review_text(r, design)]
     lines += ["", "## Your decision", "", f"To approve this version, choose Approve when asked, or type `{tool.WORDS['command']} approve`. "
               "To change it, say what should be different."]
     return "\n".join(lines) + "\n"
+
+
+def only_makes_changes(r):
+    """Whether the orchestrator is still putting in the changes of the last review as they were written, with nothing
+    new from the user since. A corrected change is new to the principal engineer, unless that review already saw it."""
+    state, review = r.s["design"], r.s["design"]["review"]
+    if not review or review["verdict"] != "CHANGES" or review["requirements"] != digest(r.dir / "requirements.md"):
+        return False
+    seen = load(r.past_reviews()[-1] / "design.json").get("corrected_fixes") or []
+    if any(correction not in seen for correction in load_design(r).get("corrected_fixes") or []):
+        return False
+    corrects_itself = state["checked"] == state.get("answered") and state["shown"] != state["checked"]
+    return state["checked"] == review["design"] or corrects_itself
 
 
 def cmd_design_ok(a):
     r = Run()
     r.check_builds()
     problems = design_problems(load_design(r))
+    problems += fix_answer_problems(r, load_design(r))
     if not criteria(r):
         problems.append("requirements.md has no acceptance criteria yet")
+    review = r.design_review()
+    if review and review["verdict"] != "PASS":
+        problems.append("the design is the same as before the review. Make the changes. If one is wrong, name it in `corrected_fixes` "
+                        "or `dropped_fixes` with the reason; for a FAIL, give the reason in `reason`")
     if problems:
         raise Refused("design rejected:\n  - " + "\n  - ".join(problems))
-    state, last_review = r.s["design"], r.s["design"]["review"]
-    if last_review and last_review["verdict"] == "FAIL" and last_review["design"] == state["checked"]:
-        state["sent_back"] += 1
+    state = r.s["design"]
+    if only_makes_changes(r):
+        state["answered"] = r.design_hash()
     state["checked"] = r.design_hash()
     r.save()
     r.log("design_ok", design=state["checked"], triggers=load_design(r)["review_triggers"])
@@ -1329,6 +1431,26 @@ def cmd_design(a):
     print(f"Also in {r.rel}/design.md")
 
 
+def cmd_design_changes(a):
+    """For the second review: the design as it was reviewed last, against the design now."""
+    r = Run()
+    if not r.past_reviews():
+        print("This design has not been reviewed before. Review all of it.")
+        return
+    folder = r.past_reviews()[-1]
+    shown = folder.relative_to(ROOT).as_posix()
+    print(f"Verdict of the last review: {r.s['design']['review']['verdict']}. Its report: {shown}/report.md")
+    for name, before, after in (
+            ("requirements.md", *(path.read_text(encoding="utf-8").splitlines() for path in (folder / "requirements.md", r.dir / "requirements.md"))),
+            ("design.json as text", *("\n".join(design_text(design)).splitlines() for design in (load(folder / "design.json"), load_design(r))))):
+        diff = list(difflib.unified_diff(before, after, "reviewed", "now", lineterm="", n=2))
+        print(f"\n## {name}\n\n" + ("\n".join(diff) or "Not changed."))
+    answers = [f"- {fix['id']}: {fix['change']}{correction_text(fix)}" for fix in r.fixes() if "asked" in fix]
+    answers += [f"- {drop['id']}: dropped, because: {drop['why']}" for drop in load_design(r).get("dropped_fixes") or []]
+    if answers:
+        print("\n## Changes from fixes.json that were not made as written\n\n" + "\n".join(answers))
+
+
 def cmd_request_review(a):
     r = Run()
     r.s["design"]["review_requested"] = True
@@ -1336,15 +1458,51 @@ def cmd_request_review(a):
     print(next_step(r))
 
 
-def record_design_review(r, verdict):
+def read_fixes(r):
+    """The changes in the principal engineer's fixes.json, checked, or an empty list without the file."""
+    path = r.dir / "design-review" / "fixes.json"
+    data = load(path, {"fixes": []})
+    fixes = data.get("fixes") if isinstance(data, dict) else None
+    if not isinstance(fixes, list) or not all(isinstance(fix, dict) and filled(fix, "problem", "change", "check") for fix in fixes):
+        raise Refused(f'{path.relative_to(ROOT).as_posix()} must look like {{"fixes": [{{"problem": "...", "change": "the exact new text or '
+                      'rule", "check": "what a test must show"}]}')
+    return [{key: fix[key].strip() for key in ("problem", "change", "check")} for fix in fixes]
+
+
+def record_design_review(r, verdict, because):
     if not r.design_checked():
         raise Refused(f"the design is not checked yet; {AGENT}orchestrator runs `design-ok` first")
-    design = r.design_hash()
+    design, state = r.design_hash(), r.s["design"]
     require_current_report(r, "design-review", "Design", design)
-    r.s["design"]["review"] = {"design": design, "verdict": verdict, "at": now()}
+    fixes = read_fixes(r)
+    if verdict == "CHANGES" and not fixes:
+        raise Refused(f"CHANGES needs {r.rel}/design-review/fixes.json with each change. Without a change, record PASS")
+    if verdict == "PASS" and fixes:
+        raise Refused("PASS refused, because fixes.json asks for changes. Record CHANGES, or remove the file and keep the points as notes")
+    if verdict == "FAIL" and because not in FAIL_REASONS:
+        raise Refused("FAIL needs a reason: " + " or ".join(f"`--because {name}` ({meaning})" for name, meaning in FAIL_REASONS.items())
+                      + ". If you can write down what to change, decide it: put each change in fixes.json and record CHANGES")
+    if verdict == "CHANGES":
+        known = state.setdefault("fixes", [])
+        known += [{"id": f"F{number}", **fix} for number, fix in enumerate(fixes, len(known) + 1)]
+        save(r.dir / "fixes.json", {"fixes": known})
+    keep_review(r)
+    state["review"] = {"design": design, "requirements": digest(r.dir / "requirements.md"), "verdict": verdict, "at": now()}
+    state["review_requested"] = False
     r.save()
-    r.log("verdict", who="design-review", verdict=verdict, design=design)
+    r.log("verdict", who="design-review", verdict=verdict, design=design, **({"because": because} if verdict == "FAIL" else {}))
     print(f"design review: {verdict} recorded for design {design}")
+
+
+def keep_review(r):
+    """Keep the reviewed version and its report, for the next review to compare with."""
+    folder = r.dir / "reviews" / str(len(r.past_reviews()) + 1)
+    folder.mkdir(parents=True)
+    for path in (r.dir / "design.json", r.dir / "requirements.md", r.dir / "design-review" / "report.md"):
+        shutil.copyfile(path, folder / path.name)
+    asked = r.dir / "design-review" / "fixes.json"
+    if asked.exists():  # moved, so that the next review can't record these again
+        asked.replace(folder / asked.name)
 
 
 def approve_design(r, typed=False):
@@ -1359,6 +1517,8 @@ def approve_design(r, typed=False):
         return "The design changed or is not finished, so there is nothing to approve yet. Run `factory.py next`."
     if r.design_review_due():
         return "The principal engineer has not reviewed this design yet, so it can't be approved. Run `factory.py next`."
+    if (r.design_review() or {}).get("verdict") == "CHANGES":
+        return "The principal engineer's changes are not in this design yet, so it can't be approved. Run `factory.py next`."
     if typed and r.s["design"].get("shown") != r.design_hash():
         return ("NOT approved: this version of the design has not been shown to the user yet. Run `factory.py design`, show them "
                 "that page and ask again.")
@@ -1437,6 +1597,10 @@ def cmd_plan_ok(a):
             errs.append(f"{ac} is not covered by any eval")
         if not any(ac in t.get("covers", []) for t in tasks):
             errs.append(f"{ac} is not covered by any task")
+    for fix in r.fixes():
+        if not any(fix["id"] in e.get("covers", []) for e in evals):
+            errs.append(f"{fix['id']} in fixes.json is not covered by any eval. Add one that shows: {fix['check']}"
+                        + (" The evals are frozen, so put it on record with `amend-evals`." if r.s["evals_hash"] else ""))
     if errs:
         raise Refused("plan rejected:\n  - " + "\n  - ".join(errs))
     if r.s["evals_hash"]:
@@ -1531,7 +1695,7 @@ def cmd_task_done(a):
 def cmd_record(a):
     r = Run()
     if a.who == "design-review":
-        record_design_review(r, a.verdict)
+        record_design_review(r, a.verdict, a.because)
         return
     if a.who == "logs":
         record_logs(r, a.verdict)
@@ -1714,6 +1878,15 @@ def cmd_resume(a):
     print(next_step(r))
 
 
+def review_summary(r):
+    last = r.s["design"]["review"]
+    if not last:
+        return "not reviewed by the principal engineer"
+    if r.changes_made():
+        return f"passed by the principal engineer with changes: {', '.join(fix['id'] for fix in r.fixes()) or 'all dropped'}"
+    return f"principal engineer review: {last['verdict']}" + ("" if r.design_review() else " on an earlier version")
+
+
 def report(r, headline, passed=False):
     files = changed_files()
     ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
@@ -1726,9 +1899,7 @@ def report(r, headline, passed=False):
                   if has_git() else f"This folder has no git. See the change with `{ENGINE} diff`"), "",
          "## Files changed", ""] + [f"- `{f}`" + (" (already changed before the run)" if f in r.s["dirty_at_start"] else "") for f in files]
     if r.s["design"]["approved"]:
-        L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you" +
-              (f"; principal engineer review: {r.design_review()['verdict']}" if r.design_review() else "; not reviewed by the principal engineer")
-              + f". Details: {r.rel}/design.json"]
+        L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you; {review_summary(r)}. Details: {r.rel}/design.json"]
     L += ["", "## Checks", ""] + [f"- {c['name']}: {mark(c['pass'])}" for c in (r.s["checks"] or {}).get("results", [])]
     was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
     if was:
@@ -1892,16 +2063,18 @@ def log_step(r):
 
 def design_step(r):
     """What is still needed before the user has approved the design, or None."""
-    state, folder = r.s["design"], r.rel
+    folder = r.rel
     if r.design_approved():
         return None
     if not r.design_checked():
         what = "revise" if (r.dir / "design.json").exists() else "write"
         return f"launch {AGENT}orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`"
     if r.design_review_due():
-        return f"launch {AGENT}principal-engineer to review the design"
-    review = r.design_review()
-    if review and review["verdict"] == "FAIL" and not state["sent_back"]:
+        return f"launch {AGENT}principal-engineer to review " + ("what changed in the design since its last review" if r.past_reviews() else "the design")
+    verdict = (r.design_review() or {}).get("verdict")
+    if verdict == "CHANGES":
+        return f"launch {AGENT}orchestrator to put the changes in {folder}/fixes.json into design.json and run `design-ok`"
+    if verdict == "FAIL" and r.design_reviews_done() < MAX_DESIGN_REVIEWS:
         return (f"launch {AGENT}orchestrator to answer {folder}/design-review/report.md in design.json and run `design-ok`")
     return f"run `{ENGINE} design`, show the user that page, then " + ask_user(
         approval_question(r), "`Approve`, `Change it`, `Principal engineer review` and `Stop`", "approve the design", "approve")
@@ -2033,7 +2206,8 @@ def unrecorded_result(agent, r):
     """The command an agent still has to run before it may finish, or None."""
     recorded, command = {
         "factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
-        "factory-principal-engineer": (bool(r.design_review()), "record design-review PASS|FAIL"),
+        "factory-principal-engineer": (bool(r.design_review()) and not r.s["design"]["review_requested"],
+                                       "record design-review PASS|CHANGES|FAIL"),
         "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
         "factory-verifier": (bool(r.record("verifier")), "record verifier PASS|FAIL"),
         "factory-judge": (bool(r.record("judge")), "record judge PASS|FAIL"),
@@ -2174,6 +2348,7 @@ def main():
     add("diff", cmd_diff, "show every change against the baseline", (["--names"], {"action": "store_true"}))
     add("design-ok", cmd_design_ok, "validate the design before review and approval")
     add("design", cmd_design, "print the design for the user to approve")
+    add("design-changes", cmd_design_changes, "show what changed in the design since its last review")
     add("request-review", cmd_request_review, "have the principal engineer review the design")
     add("plan-ok", cmd_plan_ok, "validate the plan and freeze the evals")
     add("amend-evals", cmd_amend, "correct a wrong eval, on the record", reason)
@@ -2181,7 +2356,8 @@ def main():
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
     add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
-        (["verdict"], {"nargs": "?", "choices": ["PASS", "FAIL", "UNAVAILABLE"]}),
+        (["verdict"], {"nargs": "?", "choices": ["PASS", "CHANGES", "FAIL", "UNAVAILABLE"]}),
+        (["--because"], {"choices": list(FAIL_REASONS), "help": "design-review: why a FAIL and not CHANGES"}),
         (["--lesson"], {"default": "", "help": "verifier and judge: a mistake that a rule for this repo could prevent"}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
@@ -2198,6 +2374,8 @@ def main():
         p.error(f"record {a.who} needs PASS or FAIL")
     if a.cmd == "record" and a.verdict == "UNAVAILABLE" and a.who != "logs":
         p.error("only logs can be UNAVAILABLE")
+    if a.cmd == "record" and a.verdict == "CHANGES" and a.who != "design-review":
+        p.error("only a design-review can pass with CHANGES")
     try:
         if is_guest() and a.cmd in ("start", "models", "rules-file", "flow", "init"):
             prepare_project()
