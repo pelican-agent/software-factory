@@ -11,7 +11,7 @@ Turn a request or a Jira ticket into reviewed, tested code. A team of AI agents 
 It runs in [Claude Code](https://code.claude.com/docs) today. Version 2.0 is planned to add other coding agents, starting with Codex CLI.
 
 > [!WARNING]
-> **Early software.** The engine and hooks are well tested, but the agents have only done a few small runs in real use, none of which needed repairs or several workers at once. Read the diff before you ship it.
+> **Early software.** The engine and hooks are well tested, but the agents have only finished a few small runs in real use, none of which needed repairs. Read the diff before you ship it.
 
 ## Contents
 
