@@ -10,6 +10,10 @@ ORCHESTRATOR = "factory-orchestrator"
 PRINCIPAL = "factory-principal-engineer"
 
 
+def fix(change):
+    return {"problem": f"No {change}.", "change": f"Add {change}.", "check": f"A test sees {change}."}
+
+
 class DesignTest(FactoryTest):
     def setUp(self):
         super().setUp()
@@ -19,9 +23,14 @@ class DesignTest(FactoryTest):
     def design_hash(self):
         return self.state()["design"]["checked"]
 
-    def review(self, verdict):
+    def report(self):
         self.run_file("design-review/report.md", f"Design: {self.design_hash()}\nThe cache is not needed.\n")
-        self.factory("record", "design-review", verdict)
+
+    def review(self, verdict, *changes):
+        self.report()
+        if changes:
+            self.run_file("design-review/fixes.json", {"fixes": [fix(change) for change in changes]})
+        self.factory("record", "design-review", verdict, *(["--because", "wrong-option"] if verdict == "FAIL" else []))
 
 
 class Approval(DesignTest):
@@ -137,6 +146,65 @@ class Review(DesignTest):
         self.assertIn("Approve this design?", self.factory("next"))
         self.assertIn("The cache is not needed.", self.factory("design"))
 
+    def test_the_user_decides_after_two_reviews(self):
+        risky = {"review_triggers": ["security"]}
+        self.design(**risky)
+        self.review("FAIL")
+        self.design(**risky, reason="Two.")
+        self.review("FAIL")
+        self.answer_design("Change it")
+        self.design(**risky, reason="Three.")
+        self.assertIn("Approve this design?", self.factory("next"))
+        self.assertIn("This version has not been reviewed", self.factory("design"))
+        self.assertIn(PRINCIPAL, self.factory("request-review"))
+        self.assertIn("block", self.hook("subagent-stop", agent=PRINCIPAL).stdout)
+        self.review("PASS")
+        self.assertEqual("", self.hook("subagent-stop", agent=PRINCIPAL).stdout)
+        self.answer_design()
+        self.design(**risky, reason="A repair needs another approach.")
+        self.assertIn(PRINCIPAL, self.factory("next"), "approval starts a new count")
+
+    def test_a_run_from_an_older_engine_does_not_start_over(self):
+        self.design(review_triggers=["security"])
+        state = self.state()
+        state["design"] = {"checked": state["design"]["checked"], "review": {"design": "0", "verdict": "FAIL", "at": "x"},
+                           "review_requested": False, "sent_back": 3, "shown": None, "approved": None}
+        self.run_file("state.json", state)
+        with open(self.run_dir / "events.jsonl", "a") as log:
+            for _ in range(4):
+                log.write(json.dumps({"at": "x", "event": "verdict", "who": "design-review", "verdict": "FAIL"}) + "\n")
+        self.assertIn("Approve this design?", self.factory("next"))
+        self.assertIn("has not been reviewed", self.factory("design"))
+        self.assertIn("not been reviewed before", self.factory("design-changes"))
+        self.design(review_triggers=["security"], reason="Changed by the new engine.")
+        self.answer_design()
+        self.assertTrue(self.state()["design"]["approved"])
+
+    def test_another_review_of_the_same_version(self):
+        self.design(review_triggers=["security"])
+        self.review("PASS")
+        self.assertIn(PRINCIPAL, self.factory("request-review"))
+        self.assertIn("Not changed.", self.factory("design-changes"))
+        self.review("PASS")
+        self.assertIn("Approve this design?", self.factory("next"))
+
+    def test_the_second_review_sees_what_changed(self):
+        self.design(review_triggers=["security"], contracts="one\ntwo\nthree\nfour\nfive\nsix\nseven")
+        self.assertIn("not been reviewed before", self.factory("design-changes"))
+        self.review("FAIL")
+        self.design(review_triggers=["security"], contracts="one\ntwo\nthree\nfour\nfive\nsix\nSEVEN")
+        self.assertIn("what changed in the design since its last review", self.factory("next"))
+        changes = self.factory("design-changes")
+        self.assertIn("-seven\n+SEVEN", changes)
+        self.assertNotIn("\n one", changes)
+        self.assertIn("The cache is not needed.", (self.run_dir / "reviews/1/report.md").read_text())
+        self.assertIsNone(self.state()["design"]["shown"], "a reviewer who looks has not shown it to the user")
+
+    def test_a_fail_needs_a_reason_that_no_change_can_solve(self):
+        self.design(review_triggers=["security"])
+        self.report()
+        self.refused("record", "design-review", "FAIL", because="record CHANGES")
+
     def test_review_of_an_earlier_design_does_not_count(self):
         self.design(review_triggers=["security"])
         self.run_file("design-review/report.md", f"Design: {self.design_hash()}\n")
@@ -153,6 +221,153 @@ class Review(DesignTest):
         self.assertIn("block", self.hook("subagent-stop", agent=ORCHESTRATOR).stdout)
         self.design()
         self.assertEqual("", self.hook("subagent-stop", agent=ORCHESTRATOR).stdout)
+
+
+class Changes(DesignTest):
+    """A design that passes with changes goes to the user once they are in, and each change is tested."""
+
+    def setUp(self):
+        super().setUp()
+        self.design(review_triggers=["security"])
+
+    def with_changes(self, **more):
+        return self.design(review_triggers=["security"], contracts="say(text), with a retry", **more)
+
+    def test_goes_to_the_user_without_another_review(self):
+        self.review("CHANGES", "retry")
+        self.assertIn(f"{ORCHESTRATOR} to put the changes", self.factory("next"))
+        self.factory("design")
+        self.assertIn("not in this design yet", self.type_command("approve"))
+        self.with_changes()
+        self.with_changes(reason="The orchestrator corrects itself before anyone saw it.")
+        self.assertIn("Approve this design?", self.factory("next"))
+        page = self.factory("design")
+        self.assertIn("Passed with changes, which are in this version", page)
+        self.assertIn("**F1:** No retry. Change: Add retry. Test: A test sees retry.", page)
+        self.answer_design()
+        self.assertTrue(self.state()["design"]["approved"])
+
+    def test_a_wish_of_the_user_is_reviewed(self):
+        self.review("CHANGES", "retry")
+        self.run_file("requirements.md", "- AC1: app says new\n- AC2: other is untouched\n- AC3: it sends an SMS\n")
+        self.with_changes()
+        self.assertIn(PRINCIPAL, self.factory("next"))
+
+    def test_a_change_after_the_user_saw_it_is_reviewed(self):
+        self.review("CHANGES", "retry")
+        self.with_changes()
+        self.factory("design")
+        self.answer_design("Change it")
+        self.with_changes(reason="Now also with an SMS.")
+        self.assertIn(PRINCIPAL, self.factory("next"))
+
+    def test_the_same_design_is_refused(self):
+        self.review("CHANGES", "retry")
+        self.refused("design-ok", because="the same as before the review")
+
+    def test_every_change_needs_an_eval(self):
+        self.review("CHANGES", "retry", "limit")
+        self.with_changes()
+        self.answer_design()
+        self.plan()
+        self.refused("plan-ok", because="F2 in fixes.json is not covered by any eval. Add one that shows: A test sees limit.")
+        evals = json.loads((self.run_dir / "evals.json").read_text())
+        evals["evals"][0]["covers"] += ["F1", "F2"]
+        self.run_file("evals.json", evals)
+        self.factory("plan-ok")
+        self.write("src/app.txt", "new\n")
+        self.factory("task-done", "T1")
+        self.assertIn("passed by the principal engineer with changes: F1, F2", self.finish())
+
+    def test_a_dropped_change_is_shown_and_needs_no_eval(self):
+        self.review("CHANGES", "retry")
+        design = json.loads((self.run_dir / "design.json").read_text())
+        for dropped in ([{"id": "F1"}], [{"id": "F1", "why": " "}], "F1", {"F1": "x"}, [{"id": 1, "why": "x"}]):
+            self.run_file("design.json", {**design, "dropped_fixes": dropped})
+            self.refused("design-ok", because="must look like")
+        self.run_file("design.json", {**design, "dropped_fixes": [{"id": "F9", "why": "x"}]})
+        self.refused("design-ok", because="F9, which is not in fixes.json")
+        self.design(review_triggers=["security"], dropped_fixes=[{"id": "F1", "why": "The user forbids retries."}])
+        page = self.factory("design")
+        self.assertIn("**F1:** No retry. Not done, because: The user forbids retries.", page)
+        self.assertNotIn("Each gets its own test", page)
+        self.answer_design()
+        self.plan()
+        self.factory("plan-ok")
+
+    def test_a_corrected_change_is_reviewed_and_shown_with_both_versions(self):
+        self.review("CHANGES", "retry", "limit")
+        correction = {"id": "F1", "change": "Retry once.", "why": "Endless retries block the line.", "check": "A test sees 1 retry."}
+        self.with_changes(corrected_fixes=[correction])
+        self.assertIn("what changed in the design since its last review", self.factory("next"))
+        changes = self.factory("design-changes")
+        self.assertIn("- F1: Retry once. **Corrected by the orchestrator**, because: Endless retries block the line. "
+                      "The principal engineer wrote: Add retry.", changes)
+        self.assertNotIn("F2", changes)
+        self.review("CHANGES", "log line")
+        self.with_changes(corrected_fixes=[correction], reason="With a log line.")
+        self.assertIn("Approve this design?", self.factory("next"))
+        page = self.factory("design")
+        self.assertIn("Passed with changes, which are in this version", page, "the review saw the correction")
+        self.assertIn("Change: Retry once. Test: A test sees 1 retry. **Corrected by the orchestrator**", page)
+        self.answer_design()
+        self.plan()
+        self.refused("plan-ok", because="F1 in fixes.json is not covered by any eval. Add one that shows: A test sees 1 retry.")
+
+    def test_a_correction_after_the_last_review_goes_to_the_user_as_unreviewed(self):
+        self.review("FAIL")
+        self.with_changes()
+        self.review("CHANGES", "limit")
+        self.with_changes(corrected_fixes=[{"id": "F1", "change": "Limit of 3.", "why": "1 is too few."}])
+        self.assertIn("Approve this design?", self.factory("next"))
+        page = self.factory("design")
+        self.assertIn("This version has not been reviewed", page)
+        self.assertIn("Change: Limit of 3. Test: A test sees limit. **Corrected by the orchestrator**, because: 1 is too few.", page)
+
+    def test_a_correction_added_later_is_reviewed_too(self):
+        self.review("CHANGES", "retry")
+        self.with_changes()
+        self.assertIn("Approve this design?", self.factory("next"))
+        self.with_changes(corrected_fixes=[{"id": "F1", "change": "Retry once.", "why": "Enough."}])
+        self.assertIn(PRINCIPAL, self.factory("next"))
+
+    def test_malformed_corrections_are_refused(self):
+        self.review("CHANGES", "retry")
+        good = {"id": "F1", "change": "x", "why": "y"}
+        for corrected, because in (([{"id": "F1", "why": "y"}], "must look like"), ([{**good, "check": ""}], "must look like"), ("F1", "must look like"),
+                                   ([{**good, "id": "F9"}], "F9, which is not in fixes.json"), ([good, good], "only once")):
+            self.run_file("design.json", {**json.loads((self.run_dir / "design.json").read_text()), "corrected_fixes": corrected})
+            self.refused("design-ok", because=because)
+        self.run_file("design.json", {**json.loads((self.run_dir / "design.json").read_text()), "corrected_fixes": [good],
+                                      "dropped_fixes": [{"id": "F1", "why": "x"}]})
+        self.refused("design-ok", because="only once")
+
+    def test_changes_of_a_second_review_are_added(self):
+        self.review("CHANGES", "retry")
+        self.with_changes()
+        self.factory("request-review")
+        self.review("CHANGES", "limit")
+        self.with_changes(reason="With a limit.")
+        self.assertIn("Approve this design?", self.factory("next"))
+        self.assertEqual(["F1", "F2"], [entry["id"] for entry in json.loads((self.run_dir / "fixes.json").read_text())["fixes"]])
+
+    def test_records_that_contradict_themselves_are_refused(self):
+        self.report()
+        self.refused("record", "design-review", "CHANGES", because="needs")
+        for wrong in ({"fixes": [{"problem": "x"}]}, {"fixes": "x"}, [], {"fixes": [{**fix("x"), "check": ""}]}, {"fixes": [1]}):
+            self.run_file("design-review/fixes.json", wrong)
+            self.refused("record", "design-review", "CHANGES", because="must look like")
+        self.run_file("design-review/fixes.json", {"fixes": [fix("retry")]})
+        self.refused("record", "design-review", "PASS", because="PASS refused")
+        self.assertEqual(2, self.sh("python3", ".factory/factory.py", "record", "verifier", "CHANGES", ok=False).returncode)
+
+    def test_only_the_principal_engineer_writes_changes(self):
+        asked, numbered = str(self.run_dir / "design-review/fixes.json"), str(self.run_dir / "fixes.json")
+        self.assertTrue(self.allowed("Write", agent=PRINCIPAL, file_path=asked))
+        self.assertFalse(self.allowed("Write", agent=ORCHESTRATOR, file_path=asked))
+        for agent in (PRINCIPAL, ORCHESTRATOR):
+            self.assertFalse(self.allowed("Write", agent=agent, file_path=numbered))
+            self.assertFalse(self.allowed("Write", agent=agent, file_path=str(self.run_dir / "reviews/1/report.md")))
 
 
 class Validation(DesignTest):

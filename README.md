@@ -138,7 +138,7 @@ flowchart LR
 |---|---|---|
 | Requirements | your session | Reads the request, asks once, writes acceptance criteria |
 | Design | orchestrator | Compares the realistic options and recommends one |
-| Design review | principal engineer | Only for risky or close decisions, or when you ask |
+| Design review | principal engineer | Only for risky or close decisions, or when you ask. Decides the technical trade-offs and writes down each change, which then gets its own test |
 | **Approval** | **you** | Approve, change or stop, by clicking or by typing `/factory approve` |
 | Plan and evals | orchestrator | Splits the work and writes the evals |
 | Code | up to 3 workers at once | Each edits only its own task's files |
@@ -170,6 +170,7 @@ The engine and hooks enforce these, whatever an agent says:
 
 - No agent can commit, push, publish, deploy or write through a connector. Only the engine commits, after every check has passed, and only if you typed `--commit` or `--push`.
 - No plan, evals or code before you approve the design. Changing the design needs your approval again.
+- No build while a change the principal engineer asked for has no eval, unless the design you approved drops it and says why. A change that was corrected is shown with both versions.
 - Workers can't edit files outside their task.
 - Criteria, checks and evals can't change once the work has started, except to correct a wrong eval, which the report shows you.
 - A pass is refused while a check or eval fails, and counts only for the exact code it was given on.

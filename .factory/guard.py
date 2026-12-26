@@ -11,7 +11,7 @@ import shlex
 from pathlib import Path
 
 from adapters import tool
-from paths import ROOT, in_kit, in_other_checkout, in_temp, owns, relative_to_root
+from paths import ROOT, in_kit, in_other_checkout, in_temp, owns, relative_to_root, temp_folders
 
 GIT_READ = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe",
             "cat-file", "merge-base", "rev-list", "shortlog", "for-each-ref", "check-ignore", "diff-tree",
@@ -67,6 +67,8 @@ SQL_WRITE = re.compile(r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|mer
                        r"(?:drop|alter|create)\s+(?:table|schema|database|index|view|role|user|function)|grant\s+\w+\s+on)\b", re.I)
 
 REPORT_FILE = re.compile(r">{1,2}\s*[\"']?([^\s\"';|&<>]+\.(?:md|json|jsonl|txt|csv))\b")
+PROGRAM_FILE = re.compile(r">{1,2}\s*[\"']?([^\s\"';|&<>]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|sql|java|go|rs|rb|toml|ya?ml|html|css))\b")
+SAVES_TEXT = re.compile(r"(?:^|[;&]\s*)cat\b[^;&]*<<")
 HEREDOC = re.compile(r"<<(-?)\s*([\"']?)(\w+)\2")
 
 
@@ -76,21 +78,87 @@ def without_report_text(command):
     Anything that could run the text keeps it: a pipe, a script file, a file used again in the same
     command, or shell substitution inside the text.
     """
+    def only_saved(line, text, rest):
+        target = REPORT_FILE.search(line)
+        return target and SAVES_TEXT.search(line) and Path(target.group(1)).name not in rest
+    return without_text(command, only_saved)
+
+
+def without_program_text(command):
+    """The command without programs it writes or runs in a language that is not shell, such as a Python script.
+
+    A database client named inside one is a word in a text. The shell doesn't run it.
+    """
+    def not_shell(line, text, rest):
+        if text.startswith("#!"):
+            return False
+        target = PROGRAM_FILE.search(line)
+        if target and SAVES_TEXT.search(line):
+            name = re.escape(Path(target.group(1)).name)
+            return not re.search(rf"(?:\b(?:sh|bash|zsh|source|eval)\b|(?:^|[\s;&])\.\s)[^\n;&|]*{name}", rest)
+        return bool(re.search(r"(?:^|[;&]\s*)(?:\S*/)?(?:uv run (?:\S+ )*?)?(?:python[\d.]*|node)\b[^;&|]*<<", line))
+    return without_text(command, not_shell)
+
+
+def without_text(command, removable):
+    """The command without the here-documents that `removable(first line, text, rest of the command)` accepts."""
     kept, lines = [], command.split("\n")
     while lines:
         line = lines.pop(0)
         kept.append(line)
-        start, target = HEREDOC.search(line), REPORT_FILE.search(line)
-        if not start or not target or line.count("<<") > 1 or "|" in line or not re.search(r"(?:^|[;&]\s*)cat\b[^;&]*$", line[:start.start()]):
+        start = HEREDOC.search(line)
+        if not start or line.count("<<") > 1 or "|" in line:
             continue
         strip_tabs, quote, end = start.groups()
         length = next((i for i, text in enumerate(lines) if (text.lstrip("\t") if strip_tabs else text) == end), None)
         if length is None:
             continue
-        text, after = "\n".join(lines[:length]), "\n".join(kept[:-1] + lines[length + 1:])
-        if (quote or not re.search(r"\$\(|`", text)) and Path(target.group(1)).name not in after:
+        same_line = re.sub(r">{1,2}\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)", "", line[start.end():])  # `cat <<E > file` names the file here
+        text, rest = "\n".join(lines[:length]), "\n".join(kept[:-1] + [same_line] + lines[length + 1:])
+        if (quote or not re.search(r"\$\(|`", text)) and removable(line, text, rest):
             lines = lines[length + 1:]
     return "\n".join(kept)
+
+
+def with_values(command):
+    """The command with the shell variables filled in that it sets itself, except those it sets more than once."""
+    found = re.findall(r"(?:^|[\s;&])(\w+)=(\$\(mktemp [^()]*\)|\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]+)", command)
+    for name, value in found:
+        if [other for other, _ in found].count(name) == 1:
+            command = re.sub(rf"\$\{{{name}\}}|\${name}\b", lambda _: value.strip("\"'"), command)
+    return command
+
+
+POSTGRES_CLIENT = re.compile(r"(?:psql|pg_dump|pg_restore|pg_dumpall|createdb|dropdb)$")
+# The value after -h, also behind other short options (-qh), after --host, or in a connection string.
+DATABASE_HOST = re.compile(r"(?:(?:^|\s)(?:-\w*h\s*|--host[=\s]\s*)|\bhost=)"
+                           r"(\$\(mktemp [^()]*\)[^\s\"'&]*|\"[^\"]*\"|'[^']*'|[^\s\"'&]+)")
+
+
+def reaches_other_databases(command):
+    """Whether a database client may connect to anything but a Postgres that was started in a new temporary folder.
+
+    Such a server is reached through its socket in that folder. A port proves nothing: it can be a tunnel to a shared database.
+    """
+    command = with_values(command)
+    clients = list(DATABASE_CLIENT.finditer(command))
+    if clients and re.search(r"\bPG(?:HOST|HOSTADDR|SERVICE|SERVICEFILE)=|\\c(?:onnect)?\b|\b(?:hostaddr|service)=", command):
+        return True
+    for client in clients:
+        arguments = re.match(r"(?:\"[^\"]*\"|'[^']*'|[^;&|\n\"'])*", command[client.end():]).group()
+        hosts = [host.strip("\"'") for host in DATABASE_HOST.findall(arguments)]
+        in_url = re.search(r"\w://[^/\s\"']", arguments)
+        if not POSTGRES_CLIENT.search(client.group()) or in_url or not hosts or not all(map(is_new_temporary_folder, hosts)):
+            return True
+    return False
+
+
+def is_new_temporary_folder(path):
+    """A folder inside a temporary folder. The temporary folder itself is where a usual local Postgres has its socket."""
+    made = re.match(r"\$\(mktemp (?=[^()]*-\w*d)(?:-\w+\s*)*([^\s()]*)\)", path)
+    if made:
+        return not made.group(1) or in_temp(made.group(1).strip("\"'"))
+    return path.startswith("/") and not re.search(r"[$,]", path) and os.path.realpath(path) not in temp_folders() and in_temp(path)
 
 
 # The engine, its settings and run state. The coding tool's own files are in its adapter.
@@ -169,9 +237,10 @@ def shell_problem(event):
         return "publishing, releasing and deploying are off during a factory run; the user does those."
     if CREDENTIAL_FILES.search(command):
         return "stored database credentials are off limits. `run-flows` uses them without showing them."
-    if DATABASE_CLIENT.search(command):
+    if reaches_other_databases(without_program_text(command)):
         return ("agents don't connect to databases directly during a factory run. Use the repo's own tests, or "
-                "`run-flows` if the user asked for personalised tests.")
+                "`run-flows` if the user asked for personalised tests. A throwaway Postgres of your own is fine: start it in a new "
+                "folder from `mktemp -d`, with its socket there, and connect with `-h <that folder>`.")
     problem = engine_command_problem(command, event.actor)
     if problem:
         return problem

@@ -99,13 +99,13 @@ Then run the baseline checks. If any fail before work starts, tell the user whic
 
 ## 2. The design
 
-`NEXT:` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides.
+`NEXT:` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides. The principal engineer usually passes a design with changes, which the orchestrator puts in; the design then goes to the user without another review, unless the orchestrator had to correct one of them. There are at most two reviews before the user decides.
 
 When it says so, run `design`, show the user that page in full, and ask the way it says, with exactly its question and options. The user may click or type `{{command}} approve`; a hook records either. You can't approve for them.
 
 - **Approve:** do what the note beside the answer says.
 - **Change it, or an answer in their own words:** launch the orchestrator with what they said, word for word. If they didn't say what to change, ask.
-- **Principal engineer review:** run `request-review`.
+- **Principal engineer review:** run `request-review`. This works even when the engine would not ask for another one.
 - **Stop:** `abort --reason "user stopped at the design"`.
 
 Once the design is approved, work without the user. If a repair needs a different design, `NEXT:` brings you back here.
