@@ -81,6 +81,15 @@ def read_event(name, text):
         only_planning=data.get("permission_mode") == "plan")
 
 
+CONNECTOR_EXAMPLE = "mcp__chat__post_message"
+
+
+def connector_service(tool_name):
+    """The service a connector's tool belongs to, or None when the name is not that of one tool of a connector."""
+    name = re.fullmatch(r"(mcp__[\w-]+)__[\w-]+", tool_name)
+    return name.group(1) if name else None
+
+
 def own_name(agent):
     """The engine's name for an agent, which has the plugin's name in front when it comes from there."""
     return "factory-" + agent[len(PLUGIN) + 1:] if agent.startswith(PLUGIN + ":") else agent
@@ -121,14 +130,36 @@ def models_used(data):
     return tuple(dict.fromkeys(model.partition("[")[0] for model in models))
 
 
+# What a cached token costs to read again, as a part of the model's input price. https://platform.claude.com/docs/en/about-claude/pricing
+CACHE_READ = ((re.compile(r"(?:opus|sonnet)-5-[56]"), 0.05), (re.compile(r"(?:fable|mythos)-5-[12]"), 0.025), (re.compile(""), 0.1))
+
+
+def weighted(message):
+    """The tokens of one message, counted as plain input tokens of the same model at usual price ratios."""
+    usage = message["usage"]
+    written, kept = usage.get("cache_creation_input_tokens") or 0, usage.get("cache_creation")
+    for_an_hour = (kept.get("ephemeral_1h_input_tokens") or 0) if isinstance(kept, dict) else 0
+    read = next(price for model, price in CACHE_READ if model.search(message["model"]))
+    return ((usage.get("input_tokens") or 0) + 1.25 * (written - for_an_hour) + 2 * for_an_hour
+            + read * (usage.get("cache_read_input_tokens") or 0) + 5 * (usage.get("output_tokens") or 0))
+
+
 def read_usage(path, since=None):
-    """Tokens by kind, or None when the transcript doesn't say."""
-    records = [message["usage"] for message in model_messages(path, since) if isinstance(message.get("usage"), dict)]
+    """Tokens by kind and their weighted sum, or None when the transcript doesn't say."""
+    messages = [message for message in model_messages(path, since) if isinstance(message.get("usage"), dict)]
+    records = [message["usage"] for message in messages]
 
     def total(*names):
         return sum(record.get(name) or 0 for record in records for name in names)
     return {"calls": len(records), "output": total("output_tokens"), "reread": total("cache_read_input_tokens"),
-            "new_input": total("input_tokens", "cache_creation_input_tokens")} if records else None
+            "new_input": total("input_tokens", "cache_creation_input_tokens"),
+            "weighted": round(sum(map(weighted, messages)))} if records else None
+
+
+def read_context(path):
+    """How many tokens the session held at its last message, or None. The next message reads them all again."""
+    used = [message["usage"] for message in model_messages(path) if isinstance(message.get("usage"), dict)]
+    return sum(used[-1].get(name) or 0 for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")) if used else None
 
 
 def accepts_model(name):

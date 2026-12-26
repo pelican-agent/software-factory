@@ -6,7 +6,11 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
-- You approve one short page: what gets built, why, what you accept, what only you can decide, the slices, and the result of the review. The design is refused if this page has more than 500 words. Interfaces, files, risks, tests and the compared options are in `design-details.md` in the run folder.
+- A design has to argue against itself. Every option says how it would most likely fail, every rejected one says what would make it the better choice, and a design that names no way for its recommendation to fail is refused. The principal engineer makes the case for the strongest other option before judging the recommended one.
+- The page you approve says what the run used so far and who used it. After each slice you see the total and the cost of that slice.
+- When the main session already holds more than 150,000 tokens, you hear that a new session is cheaper: before a run starts, after the baseline checks, on the page you approve and after each slice. A run goes on in a new session with `/factory resume`.
+- You can name one channel for progress in `progress_tools` in `profile.json`, for example a chat thread. Only the main session may post there, and all other connectors stay read-only during a run.
+- You approve one short page: what gets built, why, how it could fail and what would show it first, when another option would be better, what you accept, what only you can decide, the slices, and the result of the review. The design is refused if this page has more than 500 words. Interfaces, files, risks, tests and the compared options are in `design-details.md` in the run folder.
 - Large requests are built in slices. Above 30 acceptance criteria (`max_criteria` in `profile.json`), the design has to cut the request into slices or say why you want it in one piece. You approve the design once. Each slice is then planned, built, verified and graded before the next one starts, and the evals of earlier slices keep running. You can stop after any slice with what works: `finish --stop-here`.
 - `factory.py diff --slice` shows only what changed since the last finished slice, so the verifier doesn't read the earlier ones again.
 
@@ -18,6 +22,7 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
+- Token totals and shares use current prices. Reading cached tokens again was counted at twice its price on Opus 5.6, and an hour-long cache at less than its price. One large run was shown about 14% too high.
 - Agents may use `psql` and the other Postgres clients on a throwaway server of their own, through its socket in a new temporary folder. Other databases stay off limits, also on a local port, which can be a tunnel.
 - Writing a Python script or another program that only mentions a database client is no longer refused.
 - Asking for another review of a version that was already reviewed did nothing.

@@ -56,7 +56,7 @@ TICKET = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+|https?://\S+")
 COMMANDS = ("setup", "approve", "skip-logs", "status", "resume", "abort")  # words after /factory that don't describe work
 # What a token costs compared with plain input, roughly the same for all models. New input is mostly
 # written to the cache, and a cached token is read again cheaply on every later call.
-RELATIVE_PRICE = {"new_input": 1.25, "reread": 0.1, "output": 5}
+RELATIVE_PRICE = {"new_input": 1.25, "reread": 0.05, "output": 5}  # only for agents that an older engine recorded
 CATEGORIES = ("correctness", "edge_case", "end_to_end")
 TRADEOFFS = ("correctness", "simplicity", "maintainability", "scalability", "cost")
 # What makes a design worth a principal engineer's time before the user sees it.
@@ -74,6 +74,8 @@ MAX_DESIGN_REVIEWS = 2
 MAX_CRITERIA = 30
 # The user reads the page before they approve, so it has to stay short: words in `page` and `slices` together.
 PAGE_WORDS = 500
+# Every step of a run reads the main session again. Above this many tokens the user hears that a new session is cheaper.
+FULL_SESSION = 150_000
 # What a principal engineer may fail a design for. Every other fault has a fix they can write down, and that is `CHANGES`.
 FAIL_REASONS = {"wrong-option": "another option should be built", "unmet-criterion": "no change to this option meets a criterion"}
 SNAPSHOT = FDIR / "snapshot.git"
@@ -598,7 +600,38 @@ def usage_rows(r):
 
 
 def relative_cost(usage):
-    return sum(usage[kind] * price for kind, price in RELATIVE_PRICE.items())
+    return usage["weighted"] if "weighted" in usage else sum(usage[kind] * price for kind, price in RELATIVE_PRICE.items())
+
+
+def cost_so_far(r):
+    """What the run used until now and who used it, in one sentence, with the total. The total is None if nothing is known."""
+    shares = {}
+    for name, usage in usage_rows(r):
+        if usage:
+            shares[name] = shares.get(name, 0) + relative_cost(usage)
+    total = sum(shares.values())
+    if not total:
+        return "", None
+    parts = ", ".join(f"{name.replace('-', ' ')} {100 * share / total:.0f}%" for name, share in sorted(shares.items(), key=lambda item: -item[1]))
+    return f"Used so far: {rounded(total)} tokens, counted as plain input ({parts}).", total
+
+
+def rounded(tokens):
+    return f"about {tokens / 1_000_000:.1f}M" if tokens >= 1_000_000 else f"about {tokens / 1000:.0f}k"
+
+
+def full_session(transcript):
+    """What a full session costs, or an empty string while it is not full or nothing is known."""
+    held = tool.read_context(transcript)
+    if not held or held < FULL_SESSION:
+        return ""
+    return f"This session holds {rounded(held)} tokens, and every further step reads them again."
+
+
+def move_note(r):
+    """How to go on in a cheaper session, for the moments at which the user is asked something or a part is finished."""
+    full = full_session((r.s.get("transcripts") or [None])[-1])
+    return full and f"{full} To save them, type `{tool.WORDS['command']} resume` in a new session in this folder. The run goes on there."
 
 
 def usage_report(r):
@@ -611,7 +644,7 @@ def usage_report(r):
     for name, usage in known:
         lines.append(f"| {name} | {usage['calls']} | {usage['output']:,} | {usage['new_input']:,} | {usage['reread']:,} "
                      f"| {100 * relative_cost(usage) / total:.0f}% |")
-    lines += ["", f"Together about {total / 1000:,.0f}k tokens, counted as plain input. The share is an estimate from usual price ratios."]
+    lines += ["", f"Together {rounded(total)} tokens, counted as plain input of the model each one ran on. The share is an estimate from usual price ratios."]
     unknown = [name for name, usage in rows if not usage]
     return lines + ([f"Not counted, because {tool.NAME} didn't say: {', '.join(unknown)}."] if unknown else [])
 
@@ -1151,6 +1184,16 @@ def flow_report(r):
     return lines + log_report(r)
 
 
+def progress_tools(prof):
+    """The connector calls the user named for posting progress. They belong to one service, so that it stays one channel."""
+    names = prof.get("progress_tools", [])
+    if not isinstance(names, list) or not all(isinstance(name, str) and tool.connector_service(name) for name in names):
+        raise Refused('`progress_tools` in .factory/profile.json must be a list of full tool names, such as ["' + tool.CONNECTOR_EXAMPLE + '"]')
+    if len({tool.connector_service(name) for name in names}) > 1:
+        raise Refused("`progress_tools` in .factory/profile.json names more than one service; progress goes to one channel only")
+    return names
+
+
 def cmd_start(a):
     if active_id():
         raise Refused(f"run {active_id()} is still active. Use `resume` to continue it or `abort` to close it.")
@@ -1160,6 +1203,7 @@ def cmd_start(a):
     request = load(request_file(a.session), {})
     mode = choose_mode(a.mode, request)
     ships = mode in ("commit", "push")
+    channel = progress_tools(prof)
     if ships and not has_git():
         raise Refused(f"--{mode} needs a git repository. Tell the user, or start with `--mode local`.")
     remote = push_remote() if mode == "push" else None
@@ -1190,7 +1234,8 @@ def cmd_start(a):
     save(d / "state.json", {
         "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(), "models": agent_models(),
         "transcripts": [proof.get("transcript")], "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
-        "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "max_criteria": prof.get("max_criteria", MAX_CRITERIA), "baseline": base,
+        "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "max_criteria": prof.get("max_criteria", MAX_CRITERIA),
+        "progress_tools": channel, "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
@@ -1204,6 +1249,8 @@ def cmd_start(a):
     print(f"run {rid} started. Mode {mode}: {MODE_MEANS[mode]}. Files go in .factory/runs/{rid}/")
     if flow_names:
         print(f"Personalised tests in this run: {', '.join(flow_names)}")
+    if channel:
+        print(f"Progress may be posted with: {', '.join(channel)}")
     print(next_step(Run()))
 
 
@@ -1238,6 +1285,8 @@ def cmd_checks(a):
         print_slice(r)
     r.save()
     print(f"Code: {res['fingerprint']}")
+    if a.baseline and move_note(r):
+        print(f"Tell the user in one line, then go on: {move_note(r)}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
     if a.baseline:
         print(next_step(r))
@@ -1327,6 +1376,10 @@ def design_problems(design):
         missing = [key for key in TRADEOFFS if not (isinstance(tradeoffs, dict) and tradeoffs.get(key))]
         if not option.get("name") or not option.get("summary") or missing:
             problems.append(f"option {option.get('name')!r} needs a name, a summary and tradeoffs for {', '.join(TRADEOFFS)}")
+        if not filled(option, "fails_when"):
+            problems.append(f"option {option.get('name')!r} needs `fails_when`: the most likely way it goes wrong here, with the evidence")
+        if option.get("name") != design.get("recommended") and not filled(option, "better_if"):
+            problems.append(f"option {option.get('name')!r} needs `better_if`: what would have to be true for it to beat the recommended one")
     if design.get("recommended") not in [option.get("name") for option in options]:
         problems.append("`recommended` must be the name of one of the options")
     if len(options) == 1 and not design.get("single_option_reason"):
@@ -1339,13 +1392,18 @@ def page_problems(design):
     page = design.get("page")
     if not isinstance(page, dict) or not filled(page, "builds", "why"):
         return ["design.json needs `page` with `builds` and `why`: the user reads only that before they approve"]
-    accepts, decisions = page.get("accepts"), page.get("decisions")
+    accepts, decisions, failures = page.get("accepts"), page.get("decisions"), page.get("could_fail")
+    if not isinstance(failures, list) or not failures or not all(isinstance(each, dict) and filled(each, "how", "sign") for each in failures):
+        return ['`page.could_fail` must be a list with at least one {"how": "how the recommended option could turn out wrong", "sign": "what shows it first, '
+                'and what then"}. A choice without a way to fail was not examined']
     if not isinstance(accepts, list) or not all(isinstance(item, str) and item.strip() for item in accepts):
         return ["`page.accepts` must be a list of strings: limits, costs and risks the user accepts by approving"]
     if not isinstance(decisions, list) or not all(isinstance(each, dict) and filled(each, "question", "recommended", "otherwise") for each in decisions):
         return ['`page.decisions` must be a list like {"question": "...", "recommended": "...", "otherwise": "..."}; an empty one is fine']
     parts = design.get("slices") if isinstance(design.get("slices"), list) else []
-    texts = [page["builds"], page["why"], *accepts, *(each[key] for each in decisions for key in ("question", "recommended", "otherwise")),
+    options = [option for option in design.get("options") or [] if isinstance(option, dict)] if isinstance(design.get("options"), list) else []
+    texts = [page["builds"], page["why"], *accepts, *(each[key] for each in failures for key in ("how", "sign")),
+             *(str(option.get("better_if", "")) for option in options if option.get("name") != design.get("recommended")), *(each[key] for each in decisions for key in ("question", "recommended", "otherwise")),
              *(str(part.get(key, "")) for part in parts if isinstance(part, dict) for key in ("title", "goal"))]
     words = sum(len(text.split()) for text in texts)
     if words > PAGE_WORDS:
@@ -1421,6 +1479,7 @@ def design_text(design):
         lines += ["", f"### {option['name']}" + (" (recommended)" if option["name"] == design["recommended"] else ""),
                   "", option["summary"], ""]
         lines += [f"- **{key.replace('_', ' ').capitalize()}:** {value}" for key, value in option["tradeoffs"].items()]
+        lines += [f"- **{label}:** {option[key]}" for key, label in (("fails_when", "Fails when"), ("better_if", "Better if")) if option.get(key)]
     if len(design["options"]) == 1:
         lines += ["", f"Only one realistic option: {design['single_option_reason']}"]
     lines += ["", "## Why this one", "", design["reason"]]
@@ -1441,9 +1500,10 @@ def correction_text(fix):
 def page_text(design):
     """The part of the page that the orchestrator writes for the user: what they get, what they accept, what they decide."""
     page = design["page"]
-    others = [option["name"] for option in design["options"] if option["name"] != design["recommended"]]
+    others = [option for option in design["options"] if option["name"] != design["recommended"]]
     lines = [page["builds"], "", f"## Recommended: {design['recommended']}", "", page["why"]]
-    lines += ["", f"Compared with: {', '.join(others)}."] if others else []
+    lines += ["", "## How this could fail", ""] + [f"- {each['how']} First sign: {each['sign']}" for each in page["could_fail"]]
+    lines += ["", "## When another option would be better", ""] + [f"- **{option['name']}:** {option['better_if']}" for option in others] if others else []
     lines += ["", "## What you accept", ""] + ([f"- {item}" for item in page["accepts"]] or ["The design names nothing."])
     lines += ["", "## For you to decide", ""]
     lines += [f"- **{each['question']}** Recommended: {each['recommended']} Otherwise: {each['otherwise']}" for each in page["decisions"]] \
@@ -1499,6 +1559,8 @@ def design_page(r):
     """The one page that the user decides on. It names the file with everything else that they approve with it."""
     design = load_design(r)
     lines = [f"# Design: {r.s['title']}", "", *page_text(design), "", "## Principal engineer review", "", *review_text(r, design)]
+    cost = " ".join(filter(None, (cost_so_far(r)[0], move_note(r))))
+    lines += ["", "## Cost so far", "", cost] if cost else []
     lines += ["", "## Your decision", "", f"To approve this version, choose Approve when asked, or type `{tool.WORDS['command']} approve`. "
               "That accepts the recommended answers above. To change something, say what should be different.", "",
               f"Interfaces, files, risks, tests and the compared options are in {r.rel}/design-details.md. You approve them too."]
@@ -2281,7 +2343,13 @@ def cmd_next_slice(a):
         shutil.rmtree(r.dir / name)
         (r.dir / name).mkdir()
     r.log("slice_done", slice=part["id"])
-    print(f"slice {part['id']} is finished: {part['goal']} Tell the user in one line, and that they can stop here or let it go on.")
+    cost, total = cost_so_far(r)
+    if total:
+        cost += f" This slice: {rounded(total - r.s.get('cost_before_slice', 0))}."
+        r.s["cost_before_slice"] = total
+        r.save()
+    print(f"slice {part['id']} is finished: {part['goal']} Tell the user in one line, with what it cost, and that they can stop here or let it go on.")
+    print("\n".join(filter(None, (cost, move_note(r)))))
     print(next_step(r))
 
 
@@ -2507,6 +2575,9 @@ def on_user_command(event, r):
         note += f" Personalised tests asked for: {', '.join(request['flows'])}."
     if request["logs"]:
         note += " A log check was asked for."
+    if not r and full_session(event.transcript):
+        note += (f" {full_session(event.transcript)} Before you do anything else, tell the user that the same command in a new session in this "
+                 "folder is cheaper, and ask whether to go on here.")
     if request["ignored"]:
         note += (f" {', '.join(request['ignored'])} appears inside the request, so it was read as part of the work. "
                  "If the user may have meant it as an option, tell them options go before the request.")

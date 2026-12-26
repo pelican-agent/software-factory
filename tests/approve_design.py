@@ -8,11 +8,12 @@ from pathlib import Path
 
 FACTORY = ["python3", ".factory/factory.py"]
 SMALL_DESIGN = {
-    "page": {"builds": "The app says the right thing.", "why": "It is one line.", "accepts": [], "decisions": []},
+    "page": {"builds": "The app says the right thing.", "why": "It is one line.", "accepts": [], "decisions": [],
+             "could_fail": [{"how": "Another file holds the same text.", "sign": "The old text still shows; change it there too."}]},
     "problem": "The app says the wrong thing.",
     "options": [{"name": "Edit in place", "summary": "Change the text.", "tradeoffs": {
         "correctness": "meets the ask", "simplicity": "no new concepts", "maintainability": "nothing to maintain",
-        "scalability": "not affected", "cost": "minutes"}}],
+        "scalability": "not affected", "cost": "minutes"}, "fails_when": "the text is built somewhere else"}],
     "single_option_reason": "it is one line", "recommended": "Edit in place", "reason": "Nothing else is needed.",
     "contracts": "none", "files": ["src/app.txt"], "risks": [], "test_approach": "Read the text.", "review_triggers": []}
 

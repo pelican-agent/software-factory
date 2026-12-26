@@ -29,7 +29,8 @@ class Boundary(unittest.TestCase):
     def test_adapter_is_complete(self):
         for part in ("NAME", "FOLDER", "OWN_FILES", "ASK_WITH", "read_event", "refuse_call", "add_note", "hold", "WORDS",
                      "agent_file", "skill_file", "RULES_FILES", "rules_file_in_use", "load_rules_from",
-                     "KEY", "MODELS", "accepts_model", "same_model", "model_note"):
+                     "KEY", "MODELS", "accepts_model", "same_model", "model_note", "read_usage", "read_context",
+                     "connector_service", "CONNECTOR_EXAMPLE"):
             self.assertTrue(hasattr(tool, part), part)
 
 

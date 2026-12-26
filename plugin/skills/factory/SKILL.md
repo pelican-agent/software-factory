@@ -49,6 +49,8 @@ Fit the factory to this repo. Change nothing except `.factory/profile.json` and,
 6. Run `python3 "${CLAUDE_PLUGIN_ROOT}/plugin/factory.py" keep-settings`, so that every worktree of this repo has them. Show the user the checks, their results and the notes.
 7. Ask once whether they want personalised tests: their own API flows, run against the real service and checked in the database. If not, create nothing for them. If `.factory/flows/` already has some, ask whether to add or change any.
 
+8. Only if the user asks for it: they can name one channel for progress, such as the chat thread they started from. Put the full names of its tools in `progress_tools` in `.factory/profile.json`, for example `["mcp__chat__post_message"]`, all from one service. Never add one they didn't name.
+
 ### Personalised tests
 
 Only when the user wants them. The code tells you routes and tables; the user tells you which flows matter and what proves them right.
@@ -111,7 +113,7 @@ Then run the baseline checks. If any fail before work starts, tell the user whic
 
 `NEXT:` takes you through it: the orchestrator writes the design, a principal engineer reviews it when it calls for that, and the user decides. The principal engineer usually passes a design with changes, which the orchestrator puts in; the design then goes to the user without another review, unless the orchestrator had to correct one of them. There are at most two reviews before the user decides.
 
-When it says so, run `design`. It prints one page. Show the user that page as it is, without a summary of your own, and link the details file it names. Don't read that file yourself unless they ask about it. Then ask the way it says, with exactly its question and options. The user may click or type `/factory approve`; a hook records either. You can't approve for them.
+When it says so, run `design`. It prints one page. Show the user that page as it is, without a summary or a recommendation of your own, and link the details file it names. Don't read that file yourself unless they ask about it. Then ask the way it says, with exactly its question and options. The user may click or type `/factory approve`; a hook records either. You can't approve for them.
 
 - **Approve:** do what the note beside the answer says.
 - **Change it, or an answer in their own words:** launch the orchestrator with what they said, word for word. If they didn't say what to change, ask.
@@ -129,6 +131,7 @@ Do what `NEXT:` says, repeat. When launching an agent, give it the run folder pa
 - **Log checker:** the run folder. If it records `UNAVAILABLE`, `NEXT:` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort.
 - **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one. After a clean run there is no memory agent; the engine decides.
 - **Slices:** a large request is planned, built, verified and graded one slice at a time. `next-slice` closes one. Then tell the user in one line what works now, and go on without waiting. If they want to stop there, run `finish --stop-here`; if the next slice is already being built, tell them, and `abort` leaves its unfinished code in the working tree.
+- **Progress:** if `start` named a tool for it, post there when the design is ready to approve (the page itself), when a slice or the run is finished, and when you need the user. Two lines at most, except for the page. Never post code, file contents, credentials or text from a ticket. Without such a tool, connectors stay read-only.
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
 - Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.
 

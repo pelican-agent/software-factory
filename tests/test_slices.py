@@ -134,6 +134,20 @@ class Building(SliceTest):
             self.assertIn(f"| {name}-correctness | correctness | FAIL | pass |", report)
             self.assertIn(f"| {name}-R (rubric) | correctness | - | pass |", report)
 
+    def test_each_slice_says_what_it_cost(self):
+        def used(name, output):
+            path = self.temp / f"{name}.jsonl"
+            path.write_text(json.dumps({"type": "assistant", "message": {"id": name, "model": "claude-x", "usage": {"output_tokens": output}}}))
+            self.sh("python3", ".factory/factory.py", "hook", "subagent-stop", stdin=json.dumps({
+                "session_id": "s", "cwd": str(self.repo), "agent_id": name, "agent_type": "factory-worker", "stop_hook_active": True, "agent_transcript_path": str(path)}))
+        self.begin(slices=SLICES)
+        self.do_slice("S1")
+        used("a", 2000)
+        self.assertIn("Used so far: about 10k tokens, counted as plain input (worker 100%). This slice: about 10k.", self.factory("next-slice"))
+        self.do_slice("S2")
+        used("b", 1000)
+        self.assertIn("Used so far: about 15k tokens, counted as plain input (worker 100%). This slice: about 5k.", self.factory("next-slice"))
+
     def test_an_interrupted_call_can_be_repeated(self):
         self.begin(slices=SLICES)
         self.do_slice("S1")
