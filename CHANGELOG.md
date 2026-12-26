@@ -4,6 +4,11 @@ Changes that users will notice. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+
+- Large requests are built in slices. Above 30 acceptance criteria (`max_criteria` in `profile.json`), the design has to cut the request into slices or say why you want it in one piece. You approve the design once. Each slice is then planned, built, verified and graded before the next one starts, and the evals of earlier slices keep running. You can stop after any slice with what works: `finish --stop-here`.
+- `factory.py diff --slice` shows only what changed since the last finished slice, so the verifier doesn't read the earlier ones again.
+
 ### Changed
 
 - The design review comes to an end. The principal engineer can pass a design with changes: they decide each solution, the orchestrator puts it in the design, and the plan is refused until every change has an eval. If a solution turns out to be wrong, the orchestrator corrects it on the record: the principal engineer checks the correction if a review is left, and you see both versions with the reason. A design fails only if another option should be built or a criterion can't be met. A second review looks only at what changed, and after two reviews you decide. You can still ask for another one.

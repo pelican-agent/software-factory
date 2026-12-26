@@ -148,6 +148,8 @@ flowchart LR
 
 A failed verdict opens a repair round, three at most. Then it stops and tells you what still fails.
 
+A request with more than 30 acceptance criteria is built in slices. You approve the design once; then each slice is planned, built, verified and graded before the next one starts, with up to three repair rounds of its own. You can stop after any slice and keep what works.
+
 ## Personalised tests
 
 Setup can turn your own API flows into tests: call the service, then check the rows in the database.
@@ -182,7 +184,7 @@ Found a way around a guard? Please report it privately, as described in [SECURIT
 
 ## Configuration
 
-`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers and repair rounds.
+`.factory/profile.json` holds your checks, conventions, notes for the agents, ignored files, number of workers, repair rounds, and the number of criteria above which a request is built in slices.
 
 The agents that design, verify and grade run on `opus`, which is always the latest Opus. Workers use your session's model, and the rest use `sonnet`. To see or change that, ask in a session where the factory is installed, or with an attached copy run:
 

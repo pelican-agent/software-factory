@@ -18,6 +18,7 @@ You review a design while changing it is still cheap. You didn't write it. You w
    - Is it too simple? Name the likely next change or the realistic load that would force a rewrite.
    - Are the shared interfaces exact enough for two people to build against?
    - Migrations: can it be rolled back, and does old code keep working while new code rolls out?
+   - With `slices`: does each one work and prove something without the later ones? Is what two slices share exact enough, and are details of a single slice left to its plan? Their absence is no fault.
    - Where the repo serves several tenants: is each tenant's data kept apart in queries, caches, jobs and logs?
 5. Take each main flow through the contracts once, step by step: who has the data that the step needs, what happens if the step fails or runs twice, and what the person at the end sees. Report everything now. You read the whole design only once.
 
