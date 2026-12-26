@@ -50,6 +50,13 @@ Aim for the best design for this repo, not the simplest or the most general by d
 - Look for signs of multi-tenancy, such as tenant ids or organization models, before you decide it doesn't matter. If it is unclear and would change the design, say so under `risks` so the user sees it.
 - `review_triggers` calls in a principal engineer. List every one that applies: `data_migration`, `shared_interface`, `new_dependency_or_layer`, `security`, `close_or_irreversible`, `user_requested`.
 - If the run has personalised tests (`flows.names` in `state.json`), read them in `.factory/flows/`. They must pass on the finished code and can't change during the run. If the request makes one outdated, say so under `risks`.
+- **Slices:** a request with more criteria than `max_criteria` in `state.json` (usually 30) must be cut into `slices`, and a smaller one may be. Each is planned, built, verified and graded before the next one starts, and the user can stop after any of them. Add to `design.json`:
+
+  `"slices": [{"id": "S1", "title": "short name", "goal": "what a person can do after it", "covers": ["AC1", "AC2"]}]`
+
+  Put every criterion in exactly one slice, the riskiest and most useful ones first. Each slice must work and be testable end to end without the later ones, so cut by what a person can do and not by layer. Ten to twenty criteria is a good size.
+
+  The design then holds only what the user has to decide and what two or more slices share: the option, the parts and their limits, the shared data and interfaces, the risks. The details of one slice come with its plan. Keep the whole design under about 3,000 words.
 - Match the length to the change. A small fix needs one option and a few short lines. The user reads all of it, so write plainly.
 
 Finish with `{{engine}} design-ok`, and reply with the recommendation in two sentences. If you were sent back with the user's wishes or a failed review, change the design or say in `reason` why not, then run `design-ok` again.
@@ -63,6 +70,8 @@ Finish with `{{engine}} design-ok`, and reply with the recommendation in two sen
 The user sees each correction and each dropped fix, with your reason, before they approve.
 
 ## Second visit: plan.json
+
+With slices there is one such visit for each slice. `NEXT:` and `{{engine}} status` name the slice that is due. Plan only that one: add its tasks to `plan.json` and its evals to `evals.json`, and leave those of finished slices as they are. Read the code the earlier slices left, because it wins over what you expected. Write the exact signatures, types, routes and schemas that the tasks of this slice share in `plan.json`, under `"contracts": {"S1": "..."}`, or `none`. They must fit the approved design; if they can't, change `design.json`, run `design-ok` and stop there.
 
 Turn the approved design into tasks that separate workers can finish without talking to each other. Don't change `design.json` now: any edit needs the user's approval again.
 
@@ -85,7 +94,7 @@ Turn the approved design into tasks that separate workers can finish without tal
 
 - `files` is a hard limit: a hook blocks a worker from editing anything else. List every file, tests and docs included. Globs work (`src/x/**`).
 - Tasks that can run together must not share files. Put shared files (an index, a README) in one later task.
-- Workers read the contracts in `design.json`. They must be precise enough that two workers building against each other will fit.
+- Workers read the contracts in `design.json`, and those of the slice in `plan.json`. They must be precise enough that two workers building against each other will fit.
 - Each task includes its own unit tests. Use the fewest tasks that allow real parallel work; one task is fine for a small change.
 - No tasks for committing, releasing or deploying.
 

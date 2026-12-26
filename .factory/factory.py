@@ -70,6 +70,8 @@ REVIEW_TRIGGERS = {
 }
 # Reviews of one design before the user decides. The first reads all of it, the second what changed since.
 MAX_DESIGN_REVIEWS = 2
+# More criteria than this are built in slices, each planned, verified and graded on its own. `max_criteria` in the profile.
+MAX_CRITERIA = 30
 # What a principal engineer may fail a design for. Every other fault has a fix they can write down, and that is `CHANGES`.
 FAIL_REASONS = {"wrong-option": "another option should be built", "unmet-criterion": "no change to this option meets a criterion"}
 SNAPSHOT = FDIR / "snapshot.git"
@@ -261,6 +263,28 @@ class Run:
         events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
         return [event for event in events if event["event"] in kinds]
 
+    def events_in_slice(self, *kinds):
+        """Events since the last finished slice, or of the whole run."""
+        found = []
+        for event in self.events("slice_done", *kinds):
+            found = [] if event["event"] == "slice_done" else found + [event]
+        return found
+
+    def slices_open(self):
+        """The slices of the approved design that are not finished, the one being built first."""
+        return [part for part in self.s.get("slices") or [] if part["id"] not in self.s.get("slices_done", [])]
+
+    def slice(self):
+        """The slice being built now, or None when the request is built in one go."""
+        return (self.slices_open() or [None])[0]
+
+    def slices_left(self):
+        return self.slices_open()[1:]
+
+    def criteria_now(self):
+        """What has to be planned, built and graded now."""
+        return self.slice()["covers"] if self.slice() else criteria(self)
+
     def plan(self):
         plan = load(self.dir / "plan.json", {}) or {}
         if not isinstance(plan, dict):
@@ -399,8 +423,9 @@ class Run:
         return done["results"] if done and done["fingerprint"] == fingerprint() else None
 
     def check_flows(self):
-        """In a read-only run a failing flow is a finding to report, so it only has to have run."""
-        if not self.s["flows"]["names"]:
+        """In a read-only run a failing flow is a finding to report, so it only has to have run. Before the last slice
+        the service may not do yet what a flow needs."""
+        if not self.s["flows"]["names"] or self.slices_left():
             return
         results = self.flow_results()
         if results is None:
@@ -419,7 +444,7 @@ class Run:
 
     def logs_due(self):
         """What is still needed for logs the user asked for: `check`, `ask`, or None."""
-        if not self.s["logs"] or self.s["logs"]["skipped"]:
+        if not self.s["logs"] or self.s["logs"]["skipped"] or self.slices_left():
             return None
         record = self.log_record()
         if not record:
@@ -783,7 +808,7 @@ def cmd_init(a):
     docs = [d for d in ("CONTRIBUTING.md", "ARCHITECTURE.md", "AGENTS.md", "README.md", "docs") if (ROOT / d).exists()]
     in_use = tool.rules_file_in_use(ROOT)
     save(PROFILE, {"languages": sorted(set(langs)), "checks": checks, "conventions": docs, "ignore": [],
-                   "max_parallel_workers": 3, "max_repair_rounds": 3, "notes": [],
+                   "max_parallel_workers": 3, "max_repair_rounds": 3, "max_criteria": MAX_CRITERIA, "notes": [],
                    **({"rules_file": in_use} if in_use != tool.RULES_FILES[0] else {})})
     print(f"detected {', '.join(sorted(set(langs))) or 'no language'}; "
           f"checks: {', '.join(c['run'] for c in checks) or 'NONE, `{COMMAND} setup` will help you add them'}")
@@ -1163,7 +1188,7 @@ def cmd_start(a):
     save(d / "state.json", {
         "id": rid, "title": a.title, "mode": mode, "remote": remote, "rules_file": rules_file(), "models": agent_models(),
         "transcripts": [proof.get("transcript")], "start_fingerprint": fingerprint(), "session": a.session or "", "started": now(), "phase": "intake",
-        "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "baseline": base,
+        "round": 0, "max_rounds": prof.get("max_repair_rounds", 3), "max_criteria": prof.get("max_criteria", MAX_CRITERIA), "baseline": base,
         "dirty_at_start": dirty, "dirty_state": {f: file_state(f) for f in dirty},
         "profile_hash": digest(PROFILE), "requirements_hash": None, "baseline_checks": None, "plan_ok": False, "evals_hash": None,
         "flows": {"names": flow_names, "hash": flows_digest(flow_names), "done": None},
@@ -1208,6 +1233,7 @@ def cmd_checks(a):
             print("Already failing before any work: " + ", ".join(bad) + ". These won't block the run, but report them.")
     else:
         r.s["checks"] = res
+        print_slice(r)
     r.save()
     print(f"Code: {res['fingerprint']}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
@@ -1217,6 +1243,9 @@ def cmd_checks(a):
 
 def cmd_diff(a):
     """The whole change, new files included. Works with and without git."""
+    if a.slice:
+        print_slice_diff(Run(), a.names)
+        return
     for rel in changed_files():
         if a.names:
             print(rel)
@@ -1232,9 +1261,9 @@ def broken_checks(r):
     return [c["name"] for c in (r.s["checks"] or {}).get("results", []) if not c["pass"] and c["name"] not in old]
 
 
-def execute_evals(r, tag):
+def execute_evals(r, tag, evals=None):
     before, results = fingerprint(), []
-    for e in r.evals():
+    for e in r.evals() if evals is None else evals:
         if e.get("type", "command") != "command":
             continue
         log = r.dir / "logs" / f"eval-{tag}-{e['id']}.log"
@@ -1258,7 +1287,8 @@ def cmd_run_evals(a):
         print("FAIL  an eval changed source files")
     r.s["evals"] = res
     r.save()
-    rub = [e["id"] for e in r.evals() if e.get("type") == "rubric"]
+    rub = [e["id"] for e in new_evals(r) if e.get("type") == "rubric"]
+    print_slice(r)
     if rub:
         print("Rubric evals to grade by reading and running the code: " + ", ".join(rub))
     print(f"Code: {res['fingerprint']}")
@@ -1321,6 +1351,42 @@ def filled(record, *keys):
     return all(isinstance(record.get(key), str) and record[key].strip() for key in keys)
 
 
+def slice_problems(r, design):
+    """Check that a large request is cut into parts that are small enough to verify, and that nothing is left out."""
+    known, limit = criteria(r), r.s.get("max_criteria")
+    parts = design.get("slices") or []
+    if not parts:
+        if limit and len(known) > limit and not filled(design, "one_slice_reason"):
+            return [f"{len(known)} criteria are too many to build and verify in one go; the limit is {limit}. Cut them into `slices`. "
+                    "Only if the user insists on one piece, say so in `one_slice_reason`"]
+        return []
+    if not isinstance(parts, list) or len(parts) < 2 or not all(
+            isinstance(part, dict) and filled(part, "id", "title", "goal") and re.fullmatch(r"[A-Za-z0-9_-]+", part["id"])
+            and isinstance(part.get("covers"), list) and part["covers"] for part in parts):
+        return ['`slices` must be a list of two or more like {"id": "S1", "title": "...", "goal": "what works after it", "covers": ["AC1"]}']
+    problems, covered = [], [ac for part in parts for ac in part["covers"]]
+    for what, wrong in (("name the same id twice", {part["id"] for part in parts if [other["id"] for other in parts].count(part["id"]) > 1}),
+                        ("cover a criterion twice", {str(ac) for ac in covered if covered.count(ac) > 1}),
+                        ("name unknown criteria", {str(ac) for ac in covered if ac not in known}),
+                        ("leave out", {ac for ac in known if ac not in covered})):
+        if wrong:
+            problems.append(f"the slices {what}: {', '.join(sorted(wrong))}")
+    problems += [f"slice {part['id']} has {len(part['covers'])} criteria; the limit is {limit}" for part in parts if limit and len(part["covers"]) > limit]
+    done = [part for part in r.s.get("slices") or [] if part["id"] in r.s.get("slices_done", [])]
+    if [(part["id"], part["covers"]) for part in parts[:len(done)]] != [(part["id"], part["covers"]) for part in done]:
+        problems.append(f"these slices are built and must stay first and as they are: {', '.join(part['id'] for part in done)}")
+    return problems
+
+
+def size_note(r):
+    """Tell the user early that a request is large, while making it smaller costs nothing."""
+    number, limit = len(criteria(r)), r.s.get("max_criteria")
+    if not limit or number <= limit or (r.dir / "design.json").exists():
+        return ""
+    return (f". The request has {number} criteria, more than {limit}. Tell the user now that the design will cut it into slices, which are "
+            "built, verified and graded one after another, and that they can also make the request smaller")
+
+
 def approval_question(r):
     """The exact words the approval hook looks for, tied to this version of the design."""
     return f"Approve this design? [design {r.design_hash()}]"
@@ -1335,7 +1401,14 @@ def design_text(design):
         lines += [f"- **{key.replace('_', ' ').capitalize()}:** {value}" for key, value in option["tradeoffs"].items()]
     if len(design["options"]) == 1:
         lines += ["", f"Only one realistic option: {design['single_option_reason']}"]
-    lines += ["", "## Why this one", "", design["reason"], "", "## Shared interfaces", "", design["contracts"],
+    lines += ["", "## Why this one", "", design["reason"]]
+    if design.get("slices"):
+        lines += ["", "## Slices", "", "Built, verified and graded one after another. After each one you can stop with what works.", ""]
+        lines += [f"- **{part['id']}, {part['title']}:** {part['goal']} ({len(part['covers'])} criteria: {', '.join(part['covers'])})"
+                  for part in design["slices"]]
+    elif design.get("one_slice_reason"):
+        lines += ["", f"**All criteria are built in one go**, although there are more than the usual limit: {design['one_slice_reason']}"]
+    lines += ["", "## Shared interfaces", "", design["contracts"],
               "", "## Files", ""] + [f"- `{path}`" for path in design["files"]]
     lines += ["", "## Risks", ""] + ([f"- {risk}" for risk in design["risks"]] or ["None named"])
     return lines + ["", "## How it will be tested", "", design["test_approach"]]
@@ -1401,7 +1474,7 @@ def cmd_design_ok(a):
     r = Run()
     r.check_builds()
     problems = design_problems(load_design(r))
-    problems += fix_answer_problems(r, load_design(r))
+    problems += fix_answer_problems(r, load_design(r)) + slice_problems(r, load_design(r))
     if not criteria(r):
         problems.append("requirements.md has no acceptance criteria yet")
     review = r.design_review()
@@ -1523,6 +1596,7 @@ def approve_design(r, typed=False):
         return ("NOT approved: this version of the design has not been shown to the user yet. Run `factory.py design`, show them "
                 "that page and ask again.")
     r.s["design"]["approved"], r.s["waiting"] = r.design_hash(), None
+    r.s["slices"] = load_design(r).get("slices") or []
     r.save()
     r.log("design_approved", design=r.design_hash())
     return f"The user approved design {r.design_hash()}. It is recorded.\n{next_step(r)}"
@@ -1551,7 +1625,7 @@ def cmd_plan_ok(a):
     r, errs = Run(), []
     r.check_builds()
     r.check_design_approved()
-    acs, tasks, evals = criteria(r), r.tasks(), r.evals()
+    acs, tasks, evals, fresh = r.criteria_now(), r.tasks(), r.evals(), new_evals(r)
     if not acs:
         errs.append("requirements.md needs acceptance criteria written as `- AC1: ...`")
     if not tasks:
@@ -1590,15 +1664,18 @@ def cmd_plan_ok(a):
             errs.append(f"eval {e.get('id')}: category must be one of {', '.join(CATEGORIES)}")
         errs.extend(eval_problems(e))
     for c in CATEGORIES:
-        if not any(e.get("category") == c and e.get("type", "command") == "command" for e in evals):
+        if not any(e.get("category") == c and e.get("type", "command") == "command" for e in fresh):
             errs.append(f"no command eval in category {c}")
     for ac in acs:
         if not any(ac in e.get("covers", []) for e in evals):
             errs.append(f"{ac} is not covered by any eval")
         if not any(ac in t.get("covers", []) for t in tasks):
             errs.append(f"{ac} is not covered by any task")
-    for fix in r.fixes():
-        if not any(fix["id"] in e.get("covers", []) for e in evals):
+    if r.slice():
+        errs += slice_plan_problems(r, tasks, evals)
+    untested = untested_fixes(r)
+    if not r.slices_left():
+        for fix in untested:
             errs.append(f"{fix['id']} in fixes.json is not covered by any eval. Add one that shows: {fix['check']}"
                         + (" The evals are frozen, so put it on record with `amend-evals`." if r.s["evals_hash"] else ""))
     if errs:
@@ -1608,14 +1685,14 @@ def cmd_plan_ok(a):
         if all(r.status(t["id"]) == "done" for t in tasks):
             raise Refused("this is a repair round: add at least one new task to plan.json for the findings")
     else:
-        res = execute_evals(r, "before")
+        res = execute_evals(r, "before", fresh)
         passing = [e["id"] for e in res["results"] if e["pass"]]
         if res["tree_changed"]:
             raise Refused("an eval changed source files; evals must leave the repo as they found it")
         if len(passing) == len(res["results"]) and not r.plan().get("behavior_preserving"):
             raise Refused("every eval already passes before any code is written, so they can't show that the "
                           "work was done. Fix them, or for a pure refactor set \"behavior_preserving\": \"why\" in plan.json.")
-        r.s["evals_before"] = res["results"]
+        r.s["evals_before"] = r.s.get("evals_before", []) + res["results"]
         r.s["evals_hash"] = r.evals_hash()
         r.s["requirements_hash"] = digest(r.dir / "requirements.md")
         r.s["eval_ids"] = eids
@@ -1624,7 +1701,45 @@ def cmd_plan_ok(a):
     r.save()
     r.log("plan_ok", tasks=ids)
     print(f"plan accepted: {len(tasks)} tasks, {len(evals)} evals")
+    if untested and r.slices_left():
+        print("Changes from fixes.json that a later slice must still test: " + ", ".join(fix["id"] for fix in untested))
     claim_wave(r)
+
+
+def new_evals(r):
+    """The evals of the slice being built. Those of earlier slices still run every time, but are not graded again."""
+    past = (r.s.get("past_evals") or {}).get("evals", {})
+    return [e for e in r.evals() if e.get("id") not in past]
+
+
+def untested_fixes(r):
+    return [fix for fix in r.fixes() if not any(fix["id"] in e.get("covers", []) for e in r.evals())]
+
+
+def eval_digests(r, ids):
+    """What the evals of finished slices looked like, with every file they had."""
+    folder = r.dir / "evals"
+    files = [path for path in folder.rglob("*") if path.is_file() and "__pycache__" not in path.parts] if folder.is_dir() else []
+    return {"evals": {e["id"]: hashlib.sha256(json.dumps(e, sort_keys=True).encode()).hexdigest() for e in r.evals() if e.get("id") in ids},
+            "files": {path.relative_to(folder).as_posix(): digest(path) for path in files}}
+
+
+def slice_plan_problems(r, tasks, evals):
+    part, problems = r.slice(), []
+    later = {ac: other["id"] for other in r.slices_left() for ac in other["covers"]}
+    for kind, records in (("task", tasks), ("eval", evals)):
+        for record in records:
+            for ac in filter(later.get, record.get("covers", [])):
+                problems.append(f"{kind} {record.get('id')} covers {ac}, which belongs to slice {later[ac]}. Plan only {part['id']} now")
+    contracts = r.plan().get("contracts")
+    if not isinstance(contracts, dict) or not filled(contracts, part["id"]):
+        problems.append(f'plan.json needs `contracts`: {{"{part["id"]}": "exact signatures, types, routes or schemas of this slice, or none"}}')
+    past = r.s.get("past_evals")
+    if past and not r.s["evals_hash"]:
+        now_, names = eval_digests(r, past["evals"]), (("evals", "eval"), ("files", "eval file"))
+        for key, name in names:
+            problems += [f"{name} {item} of an earlier slice changed or is gone. Restore it" for item in past[key] if now_[key].get(item) != past[key][item]]
+    return problems
 
 
 def cmd_amend(a):
@@ -1637,6 +1752,8 @@ def cmd_amend(a):
     r.s["evals_hash"], r.s["evals"] = r.evals_hash(), None
     r.s["eval_ids"] = [e["id"] for e in r.evals()]
     r.s["records"].pop("judge", None)
+    if r.s.get("past_evals"):
+        r.s["past_evals"] = eval_digests(r, r.s["past_evals"]["evals"])
     r.s["amendments"].append({"at": now(), "round": r.s["round"], "reason": a.reason})
     r.save()
     r.log("amend_evals", reason=a.reason)
@@ -1769,13 +1886,14 @@ def judge_gate(r, fp):
     if (load(grades, {}) or {}).get("code") != fp:
         raise Refused(f'grades.json is not about the current code. Grade it again and set "code": "{fp}"')
     bad = []
+    fresh = [e["id"] for e in new_evals(r)]
     for e in r.evals():
         if e.get("type", "command") == "command":
             if not ran.get(e["id"]):
                 bad.append(f"eval {e['id']} {'failed' if e['id'] in ran else 'was not run'}")
-        elif not (rub.get(e["id"], {}).get("pass") is True and rub[e["id"]].get("evidence")):
+        elif e["id"] in fresh and not (rub.get(e["id"], {}).get("pass") is True and rub[e["id"]].get("evidence")):
             bad.append(f"rubric {e['id']} not passed with evidence in grades.json")
-    for ac in criteria(r):
+    for ac in r.criteria_now():
         if not (req.get(ac, {}).get("met") is True and req[ac].get("evidence")):
             bad.append(f"{ac} not marked met with evidence in grades.json")
     if bad:
@@ -1787,17 +1905,17 @@ def went_wrong(r):
     reasons = []
     if r.s["round"]:
         reasons.append("repair rounds")
-    if r.s["amendments"]:
+    if r.events_in_slice("amend_evals"):
         reasons.append("corrected evals")
-    if len(r.events("design_ok")) > 1:
+    if len(r.events_in_slice("design_ok")) > 1:
         reasons.append("a revised design")
-    if r.events("stray_files"):
+    if r.events_in_slice("stray_files"):
         reasons.append("changed files that no task owned")
-    if any(event["failed"] and not event.get("baseline") for event in r.events("checks", "evals", "flows")):
+    if any(event["failed"] and not event.get("baseline") for event in r.events_in_slice("checks", "evals", "flows")):
         reasons.append("failed checks or evals")
-    if any(event["verdict"] == "FAIL" for event in r.events("verdict")):
+    if any(event["verdict"] == "FAIL" for event in r.events_in_slice("verdict")):
         reasons.append("a failed verdict")
-    if r.events("lesson"):
+    if r.events_in_slice("lesson"):
         reasons.append("a lesson an agent reported")
     return reasons
 
@@ -1889,9 +2007,9 @@ def review_summary(r):
 
 def report(r, headline, passed=False):
     files = changed_files()
-    ev = {e["id"]: e for e in (r.s["evals"] or {}).get("results", [])}
+    ev = {e["id"]: e for e in r.s.get("past_results", []) + (r.s["evals"] or {}).get("results", [])}
     before = {e["id"]: e["pass"] for e in r.s.get("evals_before", [])}
-    g = {x.get("id"): x for x in load_records(r.dir / "judge" / "grades.json", "rubric")}
+    g = {x.get("id"): x for folder in [*finished_slices(r), r.dir] for x in load_records(folder / "judge" / "grades.json", "rubric")}
     mark = lambda ok: "pass" if ok else "FAIL" if ok is False else "not run"
     L = [f"# {r.s['title']}", "", headline, "", f"- Run: `{r.id}`", f"- Repair rounds used: {r.s['round']}",
          f"- Mode: {r.mode}", f"- Code fingerprint: `{fingerprint()}`",
@@ -1900,6 +2018,8 @@ def report(r, headline, passed=False):
          "## Files changed", ""] + [f"- `{f}`" + (" (already changed before the run)" if f in r.s["dirty_at_start"] else "") for f in files]
     if r.s["design"]["approved"]:
         L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you; {review_summary(r)}. Details: {r.rel}/design.json"]
+    if r.s.get("slices"):
+        L += ["", "## Slices", ""] + slice_report(r, passed)
     L += ["", "## Checks", ""] + [f"- {c['name']}: {mark(c['pass'])}" for c in (r.s["checks"] or {}).get("results", [])]
     was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
     if was:
@@ -1999,6 +2119,99 @@ def ship(r, files):
                     + ("" if base == "HEAD" else f" --base {base}") + "`"]
 
 
+def finished_slices(r):
+    return [r.dir / "slices" / name for name in r.s.get("slices_done", [])]
+
+
+def slice_report(r, passed):
+    current, lines = r.slice(), []
+    passed = passed and (r.record("judge") or {}).get("verdict") == "PASS"
+    for part in r.s["slices"]:
+        state = ("verified and graded" if part["id"] in r.s.get("slices_done", []) or (passed and part == current)
+                 else "**not finished**" if part == current and r.s["plan_ok"] else "**not built**")
+        lines.append(f"- {part['id']}, {part['title']}: {state} ({', '.join(part['covers'])})")
+    if (r.slices_left() or not passed) and untested_fixes(r):
+        lines += ["", "Changes the principal engineer asked for that no test covers yet: " + ", ".join(fix["id"] for fix in untested_fixes(r))]
+    return lines
+
+
+def print_slice(r):
+    """Tell the verifier and the judge which part of a large request they are looking at."""
+    part = r.slice()
+    if not part:
+        return
+    names = [each["id"] for each in r.s["slices"]]
+    print(f"Slice {part['id']} ({names.index(part['id']) + 1} of {len(names)}), {part['title']}: {', '.join(part['covers'])}. "
+          f"`{ENGINE} diff --slice` shows what it changed.")
+    if r.s.get("slices_done"):
+        print(f"Verified before, and must still work: {', '.join(r.s['slices_done'])}")
+    if r.slices_left():
+        print("Not built yet, so not a fault: " + "; ".join(f"{each['id']} ({', '.join(each['covers'])})" for each in r.slices_left()))
+        if r.s["flows"]["names"]:
+            print("The personalised tests run with the last slice.")
+
+
+SLICE_REPORTS = ("verifier", "judge", "memory")
+
+
+def keep_slice(r, folder):
+    """Copy the reports of a finished slice and the code it ended with to its own folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in SLICE_REPORTS:
+        shutil.copytree(r.dir / name, folder / name, dirs_exist_ok=True)
+    states = {rel: file_state(rel) for rel in changed_files()}
+    for rel, state in states.items():
+        if state[0] in "FX":
+            (folder / "code" / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / rel, folder / "code" / rel)
+    save(folder / "code.json", states)
+
+
+def print_slice_diff(r, only_names):
+    """The change since the last finished slice, so that nobody has to read the earlier ones again."""
+    if not r.slice():
+        raise Refused("this run has no slices; use `diff`")
+    folder = (finished_slices(r) or [None])[-1]
+    states = load(folder / "code.json") if folder else {}
+    for rel in sorted({*states, *changed_files()}):
+        if rel in states and states[rel] == file_state(rel):
+            continue
+        saved = folder / "code" / rel if folder else None
+        old = (saved.read_bytes() if saved.is_file() else b"") if rel in states else git("show", f"HEAD:{rel}", ok=(0, 128))
+        path = ROOT / rel
+        new = os.readlink(path).encode() if path.is_symlink() else path.read_bytes() if path.is_file() else b""
+        if only_names:
+            print(rel)
+        elif b"\0" in old + new:
+            print(f"--- a/{rel}\n+++ b/{rel}\nBinary file changed")
+        else:
+            before, after = (text.decode(errors="replace").splitlines() for text in (old, new))
+            print("\n".join(difflib.unified_diff(before, after, f"a/{rel}", f"b/{rel}", lineterm="")) or f"{rel}: only its mode or type changed")
+
+
+def cmd_next_slice(a):
+    r = Run()
+    r.check_builds()
+    r.check_untouched()
+    r.check_frozen()
+    if not r.slices_left():
+        raise Refused("there is no slice after this one. Run `factory.py next`.")
+    check_passed(r)
+    part = r.slice()
+    past, results = eval_digests(r, [e["id"] for e in r.evals()]), r.s["evals"]["results"]
+    keep_slice(r, r.dir / "slices" / part["id"])
+    r.s.setdefault("slices_done", []).append(part["id"])
+    r.s.update(past_evals=past, past_results=results, plan_ok=False, evals_hash=None, evals=None, checks=None, records={}, round=0, phase="plan",
+               slice_code=fingerprint())
+    r.save()
+    for name in SLICE_REPORTS:  # only now, so that an interrupted call can be repeated
+        shutil.rmtree(r.dir / name)
+        (r.dir / name).mkdir()
+    r.log("slice_done", slice=part["id"])
+    print(f"slice {part['id']} is finished: {part['goal']} Tell the user in one line, and that they can stop here or let it go on.")
+    print(next_step(r))
+
+
 def cmd_finish(a):
     r = Run()
     r.check_untouched()
@@ -2010,6 +2223,25 @@ def cmd_finish(a):
         r.check_logs()
         close(r, "done", report(r, "**Read-only run finished. Nothing in the repo changed.**"))
         return
+    untouched = bool(r.s.get("slices_done")) and fingerprint() == r.s["slice_code"]  # nothing was built since the last slice
+    left = r.slices_open() if a.stop_here and untouched else r.slices_left()
+    if left and not a.stop_here:
+        raise Refused(f"slices are left: {', '.join(part['id'] for part in left)}. Run `next-slice`. Only if the user wants to stop "
+                      "with what works now, run `finish --stop-here`")
+    if left != r.slices_open() or not left:
+        check_passed(r)
+    headline = "**Verified and judged. Ready for your review.**"
+    if left:
+        built = [part["id"] for part in r.s["slices"] if part not in left]
+        headline = f"**Verified and judged up to slice {built[-1]}. Not built, because you stopped here: {', '.join(part['id'] for part in left)}.**"
+    lines = report(r, headline, passed=True)
+    if r.mode in ("commit", "push"):
+        lines += ["", "## Commit and push", ""] + ship(r, changed_files())
+    close(r, "done", lines)
+
+
+def check_passed(r):
+    """Everything that must hold before a slice, or the whole request, counts as finished."""
     r.check_design_approved()
     left = [t["id"] for t in r.tasks() if r.status(t["id"]) != "done"]
     if left or not r.s["plan_ok"]:
@@ -2024,10 +2256,6 @@ def cmd_finish(a):
         raise Refused(f"{AGENT}memory has not run for this round, and there was {', '.join(went_wrong(r))}")
     if memory_recorded(r):
         check_memory(r)
-    lines = report(r, "**Verified and judged. Ready for your review.**", passed=True)
-    if r.mode in ("commit", "push"):
-        lines += ["", "## Commit and push", ""] + ship(r, changed_files())
-    close(r, "done", lines)
 
 
 def cmd_abort(a):
@@ -2068,7 +2296,7 @@ def design_step(r):
         return None
     if not r.design_checked():
         what = "revise" if (r.dir / "design.json").exists() else "write"
-        return f"launch {AGENT}orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`"
+        return f"launch {AGENT}orchestrator to {what} {folder}/design.json from {folder}/requirements.md and run `design-ok`" + size_note(r)
     if r.design_review_due():
         return f"launch {AGENT}principal-engineer to review " + ("what changed in the design since its last review" if r.past_reviews() else "the design")
     verdict = (r.design_review() or {}).get("verdict")
@@ -2083,14 +2311,16 @@ def design_step(r):
 def next_step(r):
     """The one thing the conductor should do now. Safe to call at any time."""
     s, d = r.s, r.rel
-    head = f"[factory {r.id} | round {s['round']}/{s['max_rounds']}] NEXT: "
+    part = r.slice()
+    where = f"slice {part['id']}, {s['slices'].index(part) + 1} of {len(s['slices'])} | " if part else ""
+    head = f"[factory {r.id} | {where}round {s['round']}/{s['max_rounds']}] NEXT: "
     if s["waiting"]:
         return head + f"waiting for the user: {s['waiting']}. After the answer, run `resume`."
     if not criteria(r):
         return head + f"collect the requirements and write {d}/requirements.md with criteria as `- AC1: ...`"
     if not s["baseline_checks"]:
         return head + f"run `{ENGINE} checks --baseline`"
-    flows_due = f"; it also runs the personalised tests the user asked for: {', '.join(s['flows']['names'])}" if s["flows"]["names"] else ""
+    flows_due = f"; it also runs the personalised tests the user asked for: {', '.join(s['flows']['names'])}" if s["flows"]["names"] and not r.slices_left() else ""
     if r.mode == "read-only":
         if not r.record("verifier"):
             return head + f"launch {AGENT}verifier for a read-only run" + flows_due
@@ -2103,7 +2333,10 @@ def next_step(r):
         if s["round"]:
             return head + (f"launch {AGENT}orchestrator to add repair tasks to {d}/plan.json. Reason: "
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
-        return head + f"launch {AGENT}orchestrator to write {d}/plan.json and {d}/evals.json for the approved design"
+        if s.get("slices_done"):
+            return head + f"launch {AGENT}orchestrator to add slice {part['id']} ({part['title']}) to {d}/plan.json and {d}/evals.json"
+        return head + (f"launch {AGENT}orchestrator to write {d}/plan.json and {d}/evals.json for "
+                       + (f"slice {part['id']} ({part['title']}) of " if part else "") + "the approved design")
     if r.in_progress():
         tasks = "\n".join(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})" for t in r.in_progress())
         return head + (f"launch one {AGENT}worker for each of these tasks that has none yet, all in one message. When one reports DONE, "
@@ -2130,6 +2363,8 @@ def next_step(r):
             return head + f"run `{ENGINE} abort --reason \"...\"` and tell the user what still fails"
     if memory_due(r):
         return head + f"{memory_step(r)}; there was {', '.join(went_wrong(r))}"
+    if r.slices_left():
+        return head + f"run `{ENGINE} next-slice`. If the user said they want to stop after this slice, run `{ENGINE} finish --stop-here` instead"
     return head + f"run `{ENGINE} finish` and give the user its summary"
 
 
@@ -2141,6 +2376,9 @@ def cmd_status(a):
     if active_id():
         r = Run()
         print(next_step(r))
+        for part in r.s.get("slices") or []:
+            state = "done" if part["id"] in r.s.get("slices_done", []) else "building" if part == r.slice() else "later"
+            print(f"  {state:12} {part['id']}  {part['title']}")
         for t in r.tasks():
             print(f"  {r.status(t['id']):12} {t['id']}  {t['title']}")
         return
@@ -2345,7 +2583,8 @@ def main():
     add("status", cmd_status, "show the run and its tasks")
     add("checks", cmd_checks, "run the repo's own checks", (["--baseline"], {"action": "store_true"}),
         (["--accept-failing"], {"action": "store_true"}))
-    add("diff", cmd_diff, "show every change against the baseline", (["--names"], {"action": "store_true"}))
+    add("diff", cmd_diff, "show every change against the baseline", (["--names"], {"action": "store_true"}),
+        (["--slice"], {"action": "store_true", "help": "only what changed since the last finished slice"}))
     add("design-ok", cmd_design_ok, "validate the design before review and approval")
     add("design", cmd_design, "print the design for the user to approve")
     add("design-changes", cmd_design_changes, "show what changed in the design since its last review")
@@ -2365,7 +2604,9 @@ def main():
     add("flow", cmd_flow, "personalised tests, outside a run", (["action"], {"choices": ["list", "sync", "databases", "run"]}),
         (["names"], {"nargs": "*"}))
     add("run-flows", cmd_run_flows, "run the personalised tests the user asked for in this run")
-    add("finish", cmd_finish, "final gate and report")
+    add("next-slice", cmd_next_slice, "close a verified slice of a large request and go on to the next one")
+    add("finish", cmd_finish, "final gate and report",
+        (["--stop-here"], {"action": "store_true", "help": "the user wants to stop after the slice that just passed"}))
     add("abort", cmd_abort, "stop the run, leave the code", reason,
         (["--force"], {"action": "store_true", "help": "close a run whose own files are damaged"}))
     add("hook", cmd_hook, f"called by {tool.NAME}", (["event"], {"choices": list(KINDS)}))
