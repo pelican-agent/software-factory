@@ -162,6 +162,7 @@ class Projects(FactoryTest):
         self.build()
         self.assertFalse((self.repo / "CLAUDE.md").exists())
         self.run_file("verifier/report.md", f"Code: {self.code()}\nFine.\n")
+        self.factory("run-evals")
         self.factory("record", "verifier", "PASS", "--lesson", "empty input was forgotten")
         self.judge()
         self.assertIn("launch factory-memory", self.factory("next"))

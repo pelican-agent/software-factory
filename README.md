@@ -11,7 +11,7 @@ Turn a request or a Jira ticket into reviewed, tested code. A team of AI agents 
 It runs in [Claude Code](https://code.claude.com/docs) today. Version 2.0 is planned to add other coding agents, starting with Codex CLI.
 
 > [!WARNING]
-> **Early software.** The engine and hooks are well tested, but the agents have only finished a few small runs in real use, none of which needed repairs. Read the diff before you ship it.
+> **Early software.** The engine and hooks are well tested, but the agents have finished only a handful of runs in real use, one of them large. Read the diff before you ship it.
 
 ## Contents
 
@@ -142,7 +142,8 @@ flowchart LR
 | **Approval** | **you** | Approve, change or stop, by clicking or by typing `/factory approve` |
 | Plan and evals | orchestrator | Splits the work and writes the evals |
 | Code | up to 3 workers at once | Each edits only its own task's files |
-| Verify | verifier | Runs your checks and drives the program end to end; never edits code |
+| Checks and evals | your session | Runs them as soon as the code is built, so no agent waits for them |
+| Verify | verifier | Drives the program end to end and explains every eval that fails; never edits code |
 | Grade | judge | Checks every eval and criterion against your original words |
 | Learn | memory | Turns mistakes into rules. Skipped when nothing went wrong. |
 

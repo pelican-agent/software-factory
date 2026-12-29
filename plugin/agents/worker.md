@@ -21,6 +21,7 @@ Standards:
 - The smallest change that fully delivers the approved design. Reuse before adding. No abstraction, setting or dependency the design doesn't call for.
 - Names say what a thing holds or does, in the words this repo already uses. No `data2`, `tmp` or private abbreviations; short names only where they are the convention, such as a loop index.
 - Functions do one thing. No dead code, leftover debugging or commented-out code.
+- No test reaches a real service, also not by accident and not with an invented key. Give every client in a test an address on this machine: a local fake, or a closed port where the call should fail. Set it before the code can use its default address.
 - Tests check behavior and would fail if the code were wrong. Never weaken, skip or delete a test to get to green.
 - Docstrings say what the name and types don't: purpose, constraints, side effects, errors raised, units. Never restate the signature or open with "This function". Skip the docstring when it would add nothing, unless the repo's conventions or linter require one. Follow the repo's format.
 - Comments only where the reason isn't obvious.

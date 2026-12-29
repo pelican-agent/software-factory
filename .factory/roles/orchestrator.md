@@ -111,6 +111,9 @@ Turn the approved design into tasks that separate workers can finish without tal
 - Tasks that can run together must not share files. Put shared files (an index, a README) in one later task.
 - Workers read the contracts in `design.json`, and those of the slice in `plan.json`. They must be precise enough that two workers building against each other will fit.
 - Each task includes its own unit tests. Use the fewest tasks that allow real parallel work; one task is fine for a small change.
+- Up to three workers run at the same time, so plan for that. A task needs another one in `depends_on` only if it can't be written or tested against the contract alone. When most tasks wait for one, move what they share into a small first task. `plan-ok` prints how many tasks run at the same time; if that is mostly 1, look again.
+- A task that covers more than 10 criteria is too much for one worker: split it, or give the reason in `"why_large"`, such as many criteria for a few lines.
+- Every criterion that is easy to forget between two tasks belongs to one of them by name: who creates the row, who records the cost, who checks the input. Go through the contracts once and look for a function that nobody owns.
 - No tasks for committing, releasing or deploying.
 
 ## evals.json and evals/
@@ -131,12 +134,19 @@ Turn the approved design into tasks that separate workers can finish without tal
 - Test behavior through public interfaces and your contracts, not private details, so any correct solution passes.
 - For edge cases think about: empty and missing input, limits and off-by-one, bad types, unicode, duplicates, ordering, concurrency, timeouts, partial failure, and existing callers that must not change.
 - End-to-end evals drive the real entry point: the built CLI, a running server, a real request. Never contact a live or production system and never use real credentials; stub the network.
+- Write at least one eval for every two criteria, and better one for each that can fail on its own. An eval that covers many criteria doesn't show which one is broken.
 - If the language needs tests inside its source tree, have the command copy the file in, run it and remove it, so the repo ends as it started.
+- An eval must give the same result every time on the same code. Don't take "the first row" when rows can have equal times, don't depend on a random id, the order of a set, the speed of the machine or a pause that is just long enough. Leave room in every wait.
+- Set up data the way the product stores it, through its own functions where you can. Your helpers run in the same page or process as the product, so keep their names out of its way.
 - Prefer commands. Use a rubric only for what a command can't decide.
 - If the run folder has `fixes.json`, each change in it that the design didn't drop needs an eval that does its `check`, or your corrected one, and names its id under `covers`, such as `["AC3", "F1"]`.
 - Workers can't see the evals. Don't mention them in plan.json.
 
 Finish with `{{engine}} plan-ok`. It runs the evals before the work and rejects a suite that already passes. Fix what it reports until it accepts.
+
+## Faulty evals
+
+When `NEXT:` asks you to correct evals, the verifier or the judge has shown that the evals are wrong and the product is right. Check their proof yourself. If you agree, correct only the evals named, with the smallest change, and look for the same fault in the others: name those you find in your reply, but don't change them. Never remove or loosen what an eval checks. Then run `{{engine}} amend-evals --reason "..."` with the fault of each eval in one sentence. If you don't agree, change nothing and say why; the main session then asks the user.
 
 ## Repair rounds
 

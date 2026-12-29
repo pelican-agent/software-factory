@@ -52,6 +52,8 @@ def git_problem(cmd):
             continue
         if sub == "worktree" and rest.startswith("list"):
             continue
+        if sub == "remote" and re.fullmatch(r"(?:-v|--verbose|get-url\s+[\w./-]+)?(?:\s*2>(?:&1|/dev/null))?", rest):
+            continue
         if sub == "stash" and rest.split(" ")[0] in ("list", "show"):
             continue
         return "git " + sub
@@ -98,6 +100,15 @@ def without_program_text(command):
             return not re.search(rf"(?:\b(?:sh|bash|zsh|source|eval)\b|(?:^|[\s;&])\.\s)[^\n;&|]*{name}", rest)
         return bool(re.search(r"(?:^|[;&]\s*)(?:\S*/)?(?:uv run (?:\S+ )*?)?(?:python[\d.]*|node)\b[^;&|]*<<", line))
     return without_text(command, not_shell)
+
+
+SEARCH = re.compile(r"(?:^|(?<=[;&|(\n]))\s*(?:\S*/)?(?:[efu]?grep|rg|ag)\b(?:\s+(?:'[^']*'|\"[^\"`$]*\"|[^\s;&|()<>`\"'$]+|\$\{?\w+\}?))+")
+LISTING = re.compile(r"(?:^|(?<=[;&\n]))\s*ls\b[^;&|\n`()<>]*(?:2>/dev/null\s*)?(?=$|[;&\n]|\|\s*(?:head|tail|sort|wc)\b[^;&|\n<>]*(?:$|[;&\n]))")
+
+
+def without_searched_words(command):
+    """The command without the quoted words it searches for. `grep 'psql'` looks for a word and runs nothing."""
+    return SEARCH.sub(lambda search: search.group() if "--pre" in search.group() else re.sub(r"'[^']*'|\"[^\"]*\"", "x", search.group()), command)
 
 
 def without_text(command, removable):
@@ -229,7 +240,7 @@ def engine_command_problem(command, actor):
 
 
 def shell_problem(event):
-    command = without_report_text(event.command)
+    command = without_searched_words(without_report_text(event.command))
     git_command = git_problem(command)
     if git_command:
         return (f"`{git_command}` is off during a factory run. Leave the changes in the working tree: the user takes it from "
@@ -245,7 +256,8 @@ def shell_problem(event):
     problem = engine_command_problem(command, event.actor)
     if problem:
         return problem
-    if event.actor == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", command):
+    # Names of files may be seen, their content not.
+    if event.actor == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", LISTING.sub(" ", command)):
         return "workers don't see the evals; work from the task and the acceptance criteria."
     protected = [path for path in written_paths(command) if FACTORY_FILE.search(path) or tool.OWN_FILES.search(path) or in_kit(path)]
     if protected:

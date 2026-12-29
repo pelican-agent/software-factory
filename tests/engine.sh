@@ -70,7 +70,8 @@ p=sys.argv[1]+"/state.json";d=json.load(open(p));d["checks"]=None;json.dump(d,op
 P
 cp $X/r $D/verifier/report.md; no_ "verifier pass without checks" $F record verifier PASS
 echo '{"session_id":"S","agent_id":"x","agent_type":"factory-verifier"}' | $F hook subagent-stop | grep -q block && echo "ok verifier must record" || bad subagent-stop
-$F checks; yes_ "verifier pass" $F record verifier PASS; $F run-evals; cp $X/r $D/judge/report.md; C=$(sed "s/Code: //" $X/r)
+$F checks; no_ "verifier pass before the evals ran" $F record verifier PASS; $F run-evals
+no_ "verifier pass with an unexplained failing eval" $F record verifier PASS; yes_ "verifier fail" $F record verifier FAIL; cp $X/r $D/judge/report.md; C=$(sed "s/Code: //" $X/r)
 echo '{"code":"'$C'","requirements":[{"id":"AC1","met":true,"evidence":"e"},{"id":"AC2","met":true,"evidence":"e"}],"rubric":[{"id":"E4","pass":true,"evidence":"e"}]}' > $D/judge/grades.json
 no_ "judge pass with failing edge eval" $F record judge PASS; yes_ "judge fail" $F record judge FAIL
 no_ "finish early" $F finish; $F rework; no_ "repair without tasks" $F plan-ok
@@ -83,7 +84,7 @@ P
 yes_ "repair plan" $F plan-ok; $F wave
 echo 'export const sub=(a,b)=>{if(typeof a!=="number"||typeof b!=="number")throw new TypeError("n");return a-b};' > src/sub.mjs
 $F task-done R1-1; no_ "stale verifier verdict" $F finish; C=$(code); no_ "report from the last round" $F record verifier PASS
-echo "Code: $C" | tee $D/verifier/report.md > $D/judge/report.md; $F record verifier PASS; $F run-evals; no_ "grades from the last round" $F record judge PASS
+echo "Code: $C" | tee $D/verifier/report.md > $D/judge/report.md; $F run-evals; yes_ "verifier pass" $F record verifier PASS; no_ "grades from the last round" $F record judge PASS
 python3 - $D $C <<'P'
 import json,sys
 p=sys.argv[1]+"/judge/grades.json";d=json.load(open(p));d["code"]=sys.argv[2];json.dump(d,open(p,"w"))

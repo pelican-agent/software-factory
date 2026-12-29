@@ -76,6 +76,12 @@ MAX_CRITERIA = 30
 PAGE_WORDS = 500
 # Every step of a run reads the main session again. Above this many tokens the user hears that a new session is cheaper.
 FULL_SESSION = 150_000
+# An eval that never ran on finished code can pass by chance. The first time, each one runs this often unless it is slow.
+EVAL_RUNS, SLOW_EVAL_S = 3, 60
+# After this many corrections of faulty evals the user is asked how to go on.
+MAX_EVAL_CORRECTIONS = 3
+# A task that covers more criteria than this has to say why it isn't split.
+MAX_TASK_CRITERIA = 10
 # What a principal engineer may fail a design for. Every other fault has a fix they can write down, and that is `CHANGES`.
 FAIL_REASONS = {"wrong-option": "another option should be built", "unmet-criterion": "no change to this option meets a criterion"}
 SNAPSHOT = FDIR / "snapshot.git"
@@ -473,6 +479,13 @@ def profile():
         raise Refused(".factory/profile.json has no checks. Run `factory.py init`, then fill in the "
                       "commands that build, lint and test this repo.")
     return p
+
+
+def stay_awake():
+    """Keep a Mac from going to sleep on its own until this process ends. A closed lid still wins."""
+    if sys.platform == "darwin" and shutil.which("caffeinate"):
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def run_cmd(cmd, timeout, log):
@@ -1257,6 +1270,7 @@ def cmd_start(a):
 def cmd_checks(a):
     prof, r = profile(), Run()
     r.check_frozen()
+    stay_awake()
     before, results = fingerprint(), []
     for c in prof["checks"]:
         log = r.dir / "logs" / f"check-{re.sub(r'[^A-Za-z0-9]+', '-', c['name'])}.log"
@@ -1288,7 +1302,7 @@ def cmd_checks(a):
     if a.baseline and move_note(r):
         print(f"Tell the user in one line, then go on: {move_note(r)}")
     r.log("checks", baseline=a.baseline, failed=[c["name"] for c in results if not c["pass"]])
-    if a.baseline:
+    if a.baseline or finished_tasks(r):
         print(next_step(r))
 
 
@@ -1312,15 +1326,28 @@ def broken_checks(r):
     return [c["name"] for c in (r.s["checks"] or {}).get("results", []) if not c["pass"] and c["name"] not in old]
 
 
-def execute_evals(r, tag, evals=None):
+def finished_tasks(r):
+    return bool(r.s["plan_ok"] and r.tasks()) and all(r.status(t["id"]) == "done" for t in r.tasks())
+
+
+def execute_evals(r, tag, evals=None, often=()):
+    """Run the command evals. Those named in `often` run several times, and one that then differs counts as failed."""
     before, results = fingerprint(), []
     for e in r.evals() if evals is None else evals:
         if e.get("type", "command") != "command":
             continue
-        log = r.dir / "logs" / f"eval-{tag}-{e['id']}.log"
-        code, secs = run_cmd(e["run"].replace("{RUN}", r.rel), e.get("timeout", 300), log)
-        ok = code == e.get("expect_exit", 0)
-        results.append({"id": e["id"], "category": e["category"], "pass": ok, "exit": code, "seconds": secs})
+        log, passes, runs, longest, shown = r.dir / "logs" / f"eval-{tag}-{e['id']}.log", 0, 0, 0, 0
+        while runs < (EVAL_RUNS if e["id"] in often and longest <= SLOW_EVAL_S else 1):
+            trial = log if not runs else log.with_suffix(f".{runs + 1}.log")
+            code, secs = run_cmd(e["run"].replace("{RUN}", r.rel), e.get("timeout", 300), trial)
+            ok, runs, longest = code == e.get("expect_exit", 0), runs + 1, max(longest, secs)
+            passes += ok
+            if not ok or runs == 1:
+                shown = code
+            if not ok and trial != log:  # the output of a failure goes where everybody looks for it
+                trial.replace(log)
+        results.append({"id": e["id"], "category": e["category"], "pass": passes == runs, "runs": runs, "passes": passes,
+                        "exit": shown, "seconds": longest})
     return {"fingerprint": fingerprint(), "at": now(), "results": results, "tree_changed": fingerprint() != before}
 
 
@@ -1329,21 +1356,42 @@ def cmd_run_evals(a):
     if not r.s["plan_ok"]:
         raise Refused("the plan and evals are not accepted yet")
     r.check_frozen()
-    res = execute_evals(r, f"r{r.s['round']}")
+    stay_awake()
+    tried = r.s.get("evals_tried") == r.evals_hash()
+    res = execute_evals(r, f"r{r.s['round']}", often=() if tried else [e["id"] for e in new_evals(r)])
+    r.s["evals"], r.s["evals_tried"] = res, r.evals_hash()
+    r.save()
+    print_evals(r)
+    r.log("evals", failed=[e["id"] for e in res["results"] if not e["pass"]])
+    if finished_tasks(r):
+        print(next_step(r))
+
+
+def print_evals(r):
+    res = r.s["evals"]
     for e in res["results"]:
-        print(f"{'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}")
+        chance = f"  passes {e['passes']} of {e['runs']} runs on the same code, so it depends on chance or time" if 0 < e.get("passes", 0) < e.get("runs", 1) else ""
+        print(f"{'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}{chance}")
         if not e["pass"]:
             print("      " + tail(r.dir / "logs" / f"eval-r{r.s['round']}-{e['id']}.log").replace("\n", "\n      "))
     if res["tree_changed"]:
         print("FAIL  an eval changed source files")
-    r.s["evals"] = res
-    r.save()
     rub = [e["id"] for e in new_evals(r) if e.get("type") == "rubric"]
     print_slice(r)
     if rub:
         print("Rubric evals to grade by reading and running the code: " + ", ".join(rub))
     print(f"Code: {res['fingerprint']}")
-    r.log("evals", failed=[e["id"] for e in res["results"] if not e["pass"]])
+
+
+def cmd_results(a):
+    """What the checks and evals said about the code as it is now, for agents that would otherwise wait for them again."""
+    r, fp = Run(), fingerprint()
+    for name, command in (("checks", "checks"), ("evals", "run-evals")):
+        if (r.s[name] or {}).get("fingerprint") != fp:
+            raise Refused(f"the {name} have not run on the code as it is now. Run `factory.py {command}`")
+    for c in r.s["checks"]["results"]:
+        print(f"{'PASS' if c['pass'] else 'FAIL'}  {c['name']}  ({c['run']}, {c['seconds']}s)")
+    print_evals(r)
 
 
 def criteria(r):
@@ -1698,8 +1746,16 @@ def record_design_review(r, verdict, because):
 
 def report_section(path, title):
     """The text under a heading of a report, without the heading, or an empty string."""
-    found = re.search(rf"^(#+)\s*{re.escape(title)}\s*$\n(.*?)(?=^#+\s|\Z)", path.read_text(encoding="utf-8"), re.M | re.S | re.I)
-    return found.group(2).strip() if found else ""
+    lines, level, found = path.read_text(encoding="utf-8").splitlines(), 0, []
+    for line in lines:
+        heading = re.match(r"(#+)\s*(.*?)\s*$", line)
+        if level and heading and len(heading.group(1)) <= level:
+            break
+        if level:
+            found.append(line)
+        elif heading and heading.group(2).lower() == title.lower():
+            level = len(heading.group(1))
+    return "\n".join(found).strip()
 
 
 def keep_review(r):
@@ -1756,6 +1812,35 @@ def eval_problems(e):
             yield f"{label}: expect_exit must be an integer"
 
 
+def size_problems(r, acs, tasks, evals):
+    """Check that a plan tests enough and that no worker gets too much. Finished tasks and frozen evals are past changing."""
+    problems, wanted = [], (len(acs) + 1) // 2
+    if not r.s["evals_hash"] and len(evals) < wanted:
+        problems.append(f"{len(evals)} evals are too few for {len(acs)} criteria; write at least {wanted}, so that a failure shows what is wrong")
+    for t in tasks:
+        if r.status(t.get("id")) == "todo" and len(t.get("covers", [])) > MAX_TASK_CRITERIA and not filled(t, "why_large"):
+            problems.append(f"task {t.get('id')} covers {len(t['covers'])} criteria, more than {MAX_TASK_CRITERIA}. Split it, or say in `why_large` "
+                            "why one worker should do all of it")
+    return problems
+
+
+def waves(tasks, cap):
+    """How many of the open tasks would run at the same time, wave by wave, if all took equally long."""
+    sizes, done, left = [], set(), list(tasks)
+    known = {t["id"] for t in tasks}
+    while left:
+        now_ = []
+        for t in left:
+            if len(now_) < cap and all(d in done or d not in known for d in t.get("depends_on", [])) and not any(overlap(t["files"], o["files"]) for o in now_):
+                now_.append(t)
+        if not now_:
+            break
+        sizes.append(len(now_))
+        done |= {t["id"] for t in now_}
+        left = [t for t in left if t["id"] not in done]
+    return sizes
+
+
 def cmd_plan_ok(a):
     r, errs = Run(), []
     r.check_builds()
@@ -1806,6 +1891,7 @@ def cmd_plan_ok(a):
             errs.append(f"{ac} is not covered by any eval")
         if not any(ac in t.get("covers", []) for t in tasks):
             errs.append(f"{ac} is not covered by any task")
+    errs += size_problems(r, acs, tasks, fresh)
     if r.slice():
         errs += slice_plan_problems(r, tasks, evals)
     untested = untested_fixes(r)
@@ -1830,12 +1916,16 @@ def cmd_plan_ok(a):
         r.s["evals_before"] = r.s.get("evals_before", []) + res["results"]
         r.s["evals_hash"] = r.evals_hash()
         r.s["requirements_hash"] = digest(r.dir / "requirements.md")
-        r.s["eval_ids"] = eids
+        r.s["eval_ids"], r.s["eval_entries"] = eids, {e["id"]: entry_digest(e) for e in evals}
+        keep_evals(r)
         print(f"evals frozen. Passing before the work (they guard existing behavior): {', '.join(passing) or 'none'}")
     r.s["plan_ok"], r.s["phase"] = True, "build"
     r.save()
     r.log("plan_ok", tasks=ids)
     print(f"plan accepted: {len(tasks)} tasks, {len(evals)} evals")
+    sizes = waves([t for t in tasks if r.status(t["id"]) == "todo"], profile().get("max_parallel_workers", 3))
+    if len(sizes) > 2:
+        print(f"Tasks at the same time, wave by wave: {', '.join(map(str, sizes))}")
     if untested and r.slices_left():
         print("Changes from fixes.json that a later slice must still test: " + ", ".join(fix["id"] for fix in untested))
     claim_wave(r)
@@ -1851,11 +1941,15 @@ def untested_fixes(r):
     return [fix for fix in r.fixes() if not any(fix["id"] in e.get("covers", []) for e in r.evals())]
 
 
+def entry_digest(e):
+    return hashlib.sha256(json.dumps(e, sort_keys=True).encode()).hexdigest()
+
+
 def eval_digests(r, ids):
     """What the evals of finished slices looked like, with every file they had."""
     folder = r.dir / "evals"
     files = [path for path in folder.rglob("*") if path.is_file() and "__pycache__" not in path.parts] if folder.is_dir() else []
-    return {"evals": {e["id"]: hashlib.sha256(json.dumps(e, sort_keys=True).encode()).hexdigest() for e in r.evals() if e.get("id") in ids},
+    return {"evals": {e["id"]: entry_digest(e) for e in r.evals() if e.get("id") in ids},
             "files": {path.relative_to(folder).as_posix(): digest(path) for path in files}}
 
 
@@ -1877,6 +1971,31 @@ def slice_plan_problems(r, tasks, evals):
     return problems
 
 
+def keep_evals(r):
+    """Keep every frozen version of the evals, so that anybody can see what a correction changed."""
+    folder = r.dir / "evals-history" / str(len(list((r.dir / "evals-history").glob("[0-9]*"))) + 1)
+    folder.mkdir(parents=True)
+    shutil.copyfile(r.dir / "evals.json", folder / "evals.json")
+    if (r.dir / "evals").is_dir():
+        shutil.copytree(r.dir / "evals", folder / "evals", ignore=shutil.ignore_patterns("__pycache__"))
+
+
+def cmd_eval_changes(a):
+    """What the last correction changed in the evals."""
+    r = Run()
+    versions = sorted((r.dir / "evals-history").glob("[0-9]*"), key=lambda folder: int(folder.name))
+    if len(versions) < 2:
+        print("The evals were not corrected in this run.")
+        return
+    print(f"Reason: {r.s['amendments'][-1]['reason']}")
+    before, after = ({path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8", errors="replace").splitlines()
+                      for path in sorted(folder.rglob("*")) if path.is_file()} for folder in versions[-2:])
+    for name in sorted({*before, *after}):
+        print("\n".join(difflib.unified_diff(before.get(name, []), after.get(name, []), f"before/{name}", f"now/{name}", lineterm="")), end="")
+        if before.get(name) != after.get(name):
+            print()
+
+
 def cmd_amend(a):
     r = Run()
     if not r.s["evals_hash"]:
@@ -1884,15 +2003,25 @@ def cmd_amend(a):
     gone = set(r.s["eval_ids"]) - {e["id"] for e in r.evals()}
     if gone:
         raise Refused(f"evals can be corrected but not removed: {', '.join(sorted(gone))}")
+    if r.evals_hash() == r.s["evals_hash"]:
+        raise Refused("the evals are the same as before; correct them first")
+    faulty = r.s.pop("faulty_evals", None)
+    if faulty:
+        others = [e["id"] for e in r.evals() if e["id"] in r.s["eval_ids"] and e["id"] not in faulty["ids"]
+                  and r.s.get("eval_entries", {}).get(e["id"], entry_digest(e)) != entry_digest(e)]
+        if others:
+            raise Refused(f"only {', '.join(faulty['ids'])} may change in evals.json now; restore {', '.join(others)}")
     r.s["evals_hash"], r.s["evals"] = r.evals_hash(), None
-    r.s["eval_ids"] = [e["id"] for e in r.evals()]
+    r.s["eval_ids"], r.s["eval_entries"] = [e["id"] for e in r.evals()], {e["id"]: entry_digest(e) for e in r.evals()}
     r.s["records"].pop("judge", None)
+    keep_evals(r)
     if r.s.get("past_evals"):
         r.s["past_evals"] = eval_digests(r, r.s["past_evals"]["evals"])
     r.s["amendments"].append({"at": now(), "round": r.s["round"], "reason": a.reason})
     r.save()
     r.log("amend_evals", reason=a.reason)
     print("evals re-frozen; the change will be shown to the user in the report")
+    print(next_step(r))
 
 
 def claim_wave(r):
@@ -1980,8 +2109,11 @@ def cmd_record(a):
             if broken_checks(r):
                 raise Refused("PASS refused, these checks fail: " + ", ".join(broken_checks(r)))
             r.check_flows()
+            check_failing_evals(r, fp, a.faulty_evals)
         else:
             judge_gate(r, fp)
+    if a.faulty_evals:
+        name_faulty_evals(r, a, fp)
     text = (rep / "report.md").read_text()
     (rep / f"report-round{r.s['round']}.md").write_text(text)
     r.s["records"][a.who] = {"verdict": a.verdict, "fingerprint": fp, "round": r.s["round"], "at": now()}
@@ -1990,6 +2122,32 @@ def cmd_record(a):
         r.log("lesson", who=a.who, text=a.lesson)
     r.log("verdict", who=a.who, verdict=a.verdict, round=r.s["round"])
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
+
+
+def check_failing_evals(r, fp, faulty):
+    """A verifier who passes the code says what is wrong with each eval that fails on it."""
+    evals = r.s["evals"]
+    if not evals or evals["fingerprint"] != fp:
+        raise Refused("run `factory.py run-evals` on the current code first")
+    unexplained = [e["id"] for e in evals["results"] if not e["pass"] and e["id"] not in faulty]
+    if unexplained:
+        raise Refused(f"PASS refused, these evals fail: {', '.join(unexplained)}. Find out why. If the product is wrong, record FAIL. If the "
+                      f"eval itself is wrong, prove it in the report and add `--faulty-evals {','.join(unexplained)}`")
+
+
+def name_faulty_evals(r, a, fp):
+    """Evals that are wrong themselves are corrected without a repair round, but only if nothing else is in the way."""
+    unknown = [name for name in a.faulty_evals if name not in r.s["eval_ids"]]
+    if unknown:
+        raise Refused(f"unknown evals: {', '.join(unknown)}")
+    defects = report_section(r.dir / a.who / "report.md", "Eval defect")
+    unproven = [name for name in a.faulty_evals if not re.search(rf"\b{re.escape(name)}\b", defects)]
+    if unproven:
+        raise Refused(f"prove it for {', '.join(unproven)} in {r.rel}/{a.who}/report.md under the heading `## Eval defect`: what the eval gets "
+                      "wrong, the evidence that the product is right, and the smallest correction")
+    if a.who == "judge":
+        judge_gate(r, fp, faulty=a.faulty_evals)
+    r.s["faulty_evals"] = {"ids": a.faulty_evals, "by": a.who}
 
 
 def require_current_report(r, who, label, expected):
@@ -2002,7 +2160,7 @@ def require_current_report(r, who, label, expected):
                       f"`{label}: {expected}` on a line of its own in the report.")
 
 
-def judge_gate(r, fp):
+def judge_gate(r, fp, faulty=()):
     r.check_frozen()
     v = r.record("verifier")
     if not v or v["verdict"] != "PASS":
@@ -2023,6 +2181,8 @@ def judge_gate(r, fp):
     bad = []
     fresh = [e["id"] for e in new_evals(r)]
     for e in r.evals():
+        if e["id"] in faulty:
+            continue
         if e.get("type", "command") == "command":
             if not ran.get(e["id"]):
                 bad.append(f"eval {e['id']} {'failed' if e['id'] in ran else 'was not run'}")
@@ -2092,6 +2252,8 @@ def check_memory(r):
 def cmd_rework(a):
     r = Run()
     r.check_builds()
+    if r.s.get("faulty_evals") and not a.reason:
+        raise Refused("only evals are at fault, so no repair round is needed. Run `factory.py next`")
     failed = [w for w in ("verifier", "judge") if (r.record(w) or {}).get("verdict") == "FAIL"]
     if (r.log_record() or {}).get("verdict") == "FAIL":
         failed.append("log-checker")
@@ -2104,6 +2266,7 @@ def cmd_rework(a):
     for t in r.in_progress():
         r.s["tasks"][t["id"]] = "todo"
     r.s["last_failure"] = a.reason or "FAIL from " + " and ".join(failed)
+    r.s.pop("faulty_evals", None)
     r.save()
     r.log("rework", round=r.s["round"], reason=r.s["last_failure"])
     print(next_step(r))
@@ -2117,6 +2280,9 @@ def cmd_wait(a):
     print("paused. Ask the user now; run `resume` once they answer.")
 
 
+LEAVE_SESSION = "archive the earlier session: it only watches, and every message there reads its whole conversation again."
+
+
 def cmd_resume(a):
     r = Run()
     if a.session:
@@ -2125,6 +2291,11 @@ def cmd_resume(a):
             r.s["transcripts"].append(transcript)
     r.s["waiting"] = None
     if a.session:
+        before = r.s["session"]
+        if before and before != a.session:
+            r.s["moved_from"] = [*r.s.get("moved_from", []), before]
+            print(f"The run moved here. Tell the user to {LEAVE_SESSION}")
+        r.s["moved_from"] = [session for session in r.s.get("moved_from", []) if session != a.session]
         r.s["session"] = a.session
         write_atomic(r.dir / "session", a.session)
     r.save()
@@ -2449,6 +2620,9 @@ def design_step(r):
         approval_question(r), "`Approve`, `Change it`, `Principal engineer review` and `Stop`", "approve the design", "approve")
 
 
+LONG_COMMAND = "It can take long: if your shell has a time limit, run it in the background and wait for it"
+
+
 def next_step(r):
     """The one thing the conductor should do now. Safe to call at any time."""
     s, d = r.s, r.rel
@@ -2485,6 +2659,22 @@ def next_step(r):
     if any(r.status(t["id"]) != "done" for t in r.tasks()):
         return head + f"run `{ENGINE} wave` and launch the workers it lists"
     spent = s["round"] >= s["max_rounds"]
+    faulty = s.get("faulty_evals")
+    if faulty and len(s["amendments"]) >= MAX_EVAL_CORRECTIONS:
+        return head + (f"the evals were corrected {len(s['amendments'])} times and {', '.join(faulty['ids'])} is still faulty. Show the user "
+                       f"{d}/{faulty['by']}/report.md and ask whether {AGENT}orchestrator should correct it once more or the run should end")
+    if faulty:
+        return head + (f"launch {AGENT}orchestrator to correct only the faulty evals {', '.join(faulty['ids'])} and run `amend-evals`. The proof is "
+                       f"in {d}/{faulty['by']}/report.md. This uses no repair round")
+    fp = fingerprint()
+    if not r.record("verifier") and (s["checks"] or {}).get("fingerprint") != fp:
+        return head + f"run `{ENGINE} checks`. {LONG_COMMAND}"
+    if not r.record("verifier") and broken_checks(r):
+        failing = ", ".join(broken_checks(r))
+        if not spent:
+            return head + f"run `{ENGINE} rework --reason \"these checks fail: {failing}. Output in {d}/logs/\"`; no verifier is needed to see that"
+    if not (r.record("judge") or (r.record("verifier") or {}).get("verdict") == "FAIL") and (s["evals"] or {}).get("fingerprint") != fp:
+        return head + f"run `{ENGINE} run-evals`. {LONG_COMMAND}"
     for who in ("verifier", "logs", "judge"):
         if who == "logs":
             if r.logs_due():
@@ -2587,7 +2777,8 @@ def on_user_command(event, r):
 def unrecorded_result(agent, r):
     """The command an agent still has to run before it may finish, or None."""
     recorded, command = {
-        "factory-orchestrator": (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
+        "factory-orchestrator": (False, "amend-evals --reason \"...\"") if r.s.get("faulty_evals") else
+        (r.s["plan_ok"], "plan-ok") if r.design_approved() else (r.design_checked(), "design-ok"),
         "factory-principal-engineer": (bool(r.design_review()) and not r.s["design"]["review_requested"],
                                        "record design-review PASS|CHANGES|FAIL"),
         "factory-log-checker": (bool(r.log_record()), "record logs PASS|FAIL|UNAVAILABLE"),
@@ -2668,6 +2859,9 @@ def answer_hook(event, r):
         except Refused as e:
             return tool.hold(f"[factory] {e}")
         return tool.add_note(event.kind, "[factory] " + note) if note else None
+    if event.kind == "turn_start" and r and event.session in r.s.get("moved_from", []):
+        return tool.add_note(event.kind, "[factory] The run goes on in another session. Don't follow it or report on it here. If the user "
+                             f"hasn't heard it yet, tell them to {LEAVE_SESSION}")
     # Another session in the same repo is left alone.
     mine = bool(r) and (not r.s["session"] or r.s["session"] == event.session)
     if not (event.is_factory_agent or mine):
@@ -2738,9 +2932,13 @@ def main():
     add("wave", cmd_wave, "claim the next tasks that can run in parallel")
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
     add("run-evals", cmd_run_evals, "run every command eval")
+    add("results", cmd_results, "print what the checks and evals said about the current code, without running them again")
+    add("eval-changes", cmd_eval_changes, "show what the last correction changed in the evals")
     add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),
         (["verdict"], {"nargs": "?", "choices": ["PASS", "CHANGES", "FAIL", "UNAVAILABLE"]}),
         (["--because"], {"choices": list(FAIL_REASONS), "help": "design-review: why a FAIL and not CHANGES"}),
+        (["--faulty-evals"], {"default": [], "type": lambda names: [name for name in names.split(",") if name],
+                              "help": "verifier PASS or judge FAIL: evals that are wrong themselves, with commas"}),
         (["--lesson"], {"default": "", "help": "verifier and judge: a mistake that a rule for this repo could prevent"}))
     add("rework", cmd_rework, "open a repair round", (["--reason"], {"default": ""}))
     add("needs-input", cmd_wait, "pause for the user", (["question"], {}))
@@ -2761,6 +2959,8 @@ def main():
         p.error("only logs can be UNAVAILABLE")
     if a.cmd == "record" and a.verdict == "CHANGES" and a.who != "design-review":
         p.error("only a design-review can pass with CHANGES")
+    if a.cmd == "record" and a.faulty_evals and (a.who, a.verdict) not in (("verifier", "PASS"), ("judge", "FAIL")):
+        p.error("--faulty-evals goes with `verifier PASS` or `judge FAIL`")
     try:
         if is_guest() and a.cmd in ("start", "models", "rules-file", "flow", "init"):
             prepare_project()

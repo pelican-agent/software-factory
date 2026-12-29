@@ -2,6 +2,26 @@
 
 Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.1] - 2026-12-29
+
+Finish or abort an active run before you update.
+
+### Changed
+
+- The main session runs the checks and the evals as soon as the code is built, before the verifier starts. Each new eval runs three times, so one that depends on chance shows up at once. Failing checks open a repair round without a verifier. The verifier and the judge read the results with `factory.py results` and don't wait for slow commands.
+- A verifier can pass the code only if it explains every eval that fails.
+- A Mac doesn't go to sleep on its own while checks or evals run.
+- A plan needs at least one eval for every two criteria, and a task that covers more than 10 criteria needs a reason. `plan-ok` prints how many tasks run at the same time.
+- The main session schedules an hourly job in its own session, where Claude Code offers that, so a run goes on after a usage limit has reset. Agents that a limit stopped are continued, not started again.
+- Workers give every client in a test an address on this machine, so that no test reaches a real service. The verifier looks for tests that could.
+
+### Fixed
+
+- A faulty eval can no longer fail a run whose code is right. The verifier or the judge proves the fault, the orchestrator corrects the eval on the record, and only the evals and the judge run again. This uses no repair round. `factory.py eval-changes` shows what a correction changed.
+- The memory agent saves its rules in small edits. Before, it put everything in one script, which a permission check could refuse, and all lessons were lost.
+- Commands are no longer refused for a word they only search for, such as `grep 'psql'` or `grep "git push"`. Workers may list the run folder, but still can't read the evals. `git remote -v` and keeping the Mac awake work during a run.
+- When a run moves to a new session, you are told to archive the earlier one, and that one stops reporting on the run.
+
 ## [1.3.0] - 2026-12-26
 
 Finish or abort an active run before you update.
@@ -105,6 +125,7 @@ The first numbered release. Everything below came after the initial commit.
 - The guard for the factory's own files now looks at what a command writes to. It also catches deleting the whole folder, paths held in variables, and tools such as `perl -pi`, `ln` and `dd`.
 - Agents can't read stored database credentials, run database clients directly, or change data through a connector's SQL.
 
+[1.3.1]: https://github.com/pelican-agent/software-factory/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/pelican-agent/software-factory/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/pelican-agent/software-factory/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/pelican-agent/software-factory/compare/v1.0.0...v1.1.0

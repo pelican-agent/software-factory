@@ -169,8 +169,9 @@ class Building(SliceTest):
         self.factory("plan-ok")
         self.write("src/S2.txt", "good\n")
         self.factory("task-done", "S2-T")
-        self.assertIn("personalised tests the user asked for: order", self.factory("next"))
         self.run_file("verifier/report.md", f"Code: {self.code()}\n")
+        self.factory("run-evals")
+        self.assertIn("personalised tests the user asked for: order", self.factory("next"))
         self.refused("record", "verifier", "PASS", because="asked for personalised tests")
 
     def test_a_later_slice_cannot_break_an_earlier_one(self):
@@ -179,12 +180,9 @@ class Building(SliceTest):
         self.factory("next-slice")
         self.build_slice("S2")
         self.write("src/S1.txt", "broken\n")
-        self.verify()
+        self.run_file("verifier/report.md", f"Code: {self.code()}\n")
         self.assertIn("FAIL  S1-correctness", self.factory("run-evals"))
-        code = self.code()
-        self.run_file("judge/report.md", f"Code: {code}\n")
-        self.run_file("judge/grades.json", {"code": code, "requirements": [{"id": "AC3", "met": True, "evidence": "x"}], "rubric": [{"id": "S2-R", "pass": True, "evidence": "x"}]})
-        self.refused("record", "judge", "PASS", because="eval S1-correctness failed")
+        self.refused("record", "verifier", "PASS", because="these evals fail: S1-correctness")
 
     def test_evals_of_a_finished_slice_stay_as_they_were(self):
         self.begin(slices=SLICES)
