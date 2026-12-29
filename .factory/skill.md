@@ -120,13 +120,17 @@ Do what `NEXT:` says, repeat. When launching an agent, give it the run folder pa
 - **Orchestrator:** the run folder, and whether `NEXT:` wants the design or the plan. In a repair round also the failure reason and the report paths.
 - **Workers:** one agent per task that `NEXT:` lists, all in one message so they run in parallel. Give each its task id. When one replies `DONE`, run `task-done <id>`. When one replies `BLOCKED`, wait for the others, mark those done, then `rework --reason "<what it said>"`.
 - **Log checker:** the run folder. If it records `UNAVAILABLE`, `NEXT:` tells you what to ask the user. For `Try again`, launch it again once Grafana is connected; for `Stop`, abort.
-- **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one. After a clean run there is no memory agent; the engine decides.
+- **Principal engineer, verifier, judge, memory:** the run folder. Always a fresh agent, never a continued one. After a clean run there is no memory agent; the engine decides. If the memory agent couldn't save its rules, show the user the rules it proposed, word for word, so that they are not lost.
 - **Slices:** a large request is planned, built, verified and graded one slice at a time. `next-slice` closes one. Then tell the user in one line what works now, and go on without waiting. If they want to stop there, run `finish --stop-here`; if the next slice is already being built, tell them, and `abort` leaves its unfinished code in the working tree.
 - **Progress:** if `start` named a tool for it, post there when the design is ready to approve (the page itself), when a slice or the run is finished, and when you need the user. Two lines at most, except for the page. Never post code, file contents, credentials or text from a ticket. Without such a tool, connectors stay read-only.
+- **Usage limits:** they stop you and all agents, and nothing starts again by itself. {{restart}} An agent that a limit stopped has not failed. When the limit has reset, send that same agent a message to go on; it still knows what it read. Check first that it isn't already working.
 - If an agent dies or returns without recording its result, launch it again once. If that fails too, `abort` with the reason.
-- Use a 10-minute timeout for `checks`, `run-evals` and `plan-ok`.
+- **Checks and evals:** you run them, when `NEXT:` says so, so that no agent waits for them. They can take longer than your shell allows. Then run them in the background and go on when they have finished.
+- **Faulty evals:** if `NEXT:` has the orchestrator correct evals, tell the user in one line which ones and why the product is not at fault. The final report names every correction.
 
 Hooks block commits, pushes, publishing, and connector writes during a run; only `finish` commits or pushes, and only if the user chose that. If something is blocked, that is the design: don't look for a way around it.
+
+If `resume` says that the run moved here, tell the user to archive the earlier session.
 
 Pause with `needs-input "<question>"` only when no reasonable assumption exists and a wrong guess would waste the run.
 

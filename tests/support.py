@@ -190,6 +190,7 @@ class FactoryTest(unittest.TestCase):
 
     def verify(self):
         self.run_file("verifier/report.md", f"Code: {self.code()}\nLooks right.\n")
+        self.factory("run-evals")
         return self.factory("record", "verifier", "PASS")
 
     def judge(self):

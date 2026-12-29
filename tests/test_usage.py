@@ -193,8 +193,10 @@ class NextStepComesAlong(FactoryTest):
         self.assertIn("NEXT: launch one factory-worker", self.turn())
         self.assertIn("T1: app  (owns src/app.txt)", self.turn())
         self.write("src/app.txt", "new\n")
-        self.assertIn("NEXT: launch factory-verifier", self.factory("task-done", "T1"))
-        self.assertNotIn("NEXT", self.factory("checks"), "agents run this one, and the next step is not theirs")
+        self.assertIn("NEXT: run `python3 .factory/factory.py checks`", self.factory("task-done", "T1"))
+        self.assertIn("NEXT: run `python3 .factory/factory.py run-evals`", self.factory("checks"))
+        self.assertIn("NEXT: launch factory-verifier", self.factory("run-evals"))
+        self.assertNotIn("NEXT", self.factory("results"), "agents run this one, and the next step is not theirs")
 
     def test_next_wave_starts_by_itself(self):
         self.start()
@@ -242,6 +244,7 @@ class LearningOnlyWhenThereIsSomething(FactoryTest):
     def test_reported_lesson(self):
         self.build()
         self.run_file("verifier/report.md", f"Code: {self.code()}\n")
+        self.factory("run-evals")
         self.factory("record", "verifier", "PASS", "--lesson", "Dates were read as US dates.")
         self.judge()
         self.needs_memory("a lesson an agent reported")

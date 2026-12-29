@@ -18,7 +18,10 @@ RULES_FILES = ("CLAUDE.md", "AGENTS.md")
 WORDS = {"command": "/factory", "arguments": "$ARGUMENTS", "session": "${CLAUDE_SESSION_ID}",
          "engine": "python3 .factory/factory.py", "reference": ".factory/README.md", "agent": "factory-",
          "approve_checks": "Run `.factory/attach.sh .` so the new checks are pre-approved.",
-         "rules_file": f"`{RULES_FILES[0]}`", "load_connectors": ", loading them with ToolSearch if needed"}
+         "rules_file": f"`{RULES_FILES[0]}`", "load_connectors": ", loading them with ToolSearch if needed",
+         "restart": "If you have the `CronCreate` tool (load it with ToolSearch if needed), schedule one job in this session that recurs every hour at "
+                    "an odd minute, with the prompt `If the factory run stands still, go on with it: run the engine's next. If agents are working, "
+                    "reply with one word.` Delete it with `CronDelete` when the run ends, or while you wait for the user."}
 
 PLUGIN = "factory"  # the plugin's name, which Claude Code puts before its agents and command
 PLUGIN_FOLDER = "${CLAUDE_PLUGIN_ROOT}"  # Claude Code fills this in when it loads the plugin
@@ -39,7 +42,9 @@ def plugin_words(kit=PLUGIN_FOLDER):
 ACTIONS = {"Bash": "shell", "PowerShell": "shell", "Read": "read", "Grep": "search", "Glob": "search",
            "Edit": "edit", "Write": "edit", "NotebookEdit": "edit", ASK_WITH: "question", "Agent": "launch", "Task": "launch",
            # The desktop app's own tools for its progress list and next-step box.
-           "mcp__ccd_turn__update_plan": "display", "mcp__ccd_turn__wrap_up": "display"}
+           "mcp__ccd_turn__update_plan": "display", "mcp__ccd_turn__wrap_up": "display",
+           # Keeps this Mac from sleeping while the session works. It asks the user itself.
+           "mcp__ccd_host__request_keep_awake": "display"}
 # `opus` is always the latest Opus, the strongest model that every plan with Opus includes.
 MODELS = {"strongest": "opus", "session": "inherit", "light": "sonnet"}
 MODEL_NAME = re.compile(r"(?:opus|sonnet|haiku|fable)(?:\[1m\])?|inherit|[\w.:/-]*(?:claude|anthropic)[\w.:/-]*(?:\[1m\])?|arn:[\w.:/-]+")

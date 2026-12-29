@@ -209,6 +209,20 @@ class Guards(FactoryTest):
             "cat > x.py <<'E'\n#!/bin/sh\npsql -l\nE\n./x.py", "cat > x.sh <<'E'\npsql -l\nE", "cat > x.py <<E\n`psql -l`\nE",
             "sh <<'E'\npsql -l\nE", "cat > x.py <<'E'\nx\nE\npsql -l", "cat > x.py <<'E'\nimport os; os.system('git push')\nE")
 
+    def test_words_in_a_search_are_not_commands(self):
+        self.commands(True, "ps -axo command | grep -E 'update.sh|pg_dump|psql|curl '", "grep -rnE 'initdb|psql' docs", 'grep -rn "git push" docs',
+                      "rg 'npm publish' README.md", "git remote", "git remote -v", "git remote get-url origin")
+        self.commands(False, "grep 'x' f | psql -h prod", "grep -rn x . ; psql -l", 'grep "$(psql -l)" x', "grep `psql -l` x", "grep x f && git push",
+                      "git remote add x y", "git remote -v; git remote remove origin", "echo x | grep y; bash -c 'git push'")
+
+    def test_a_worker_sees_the_names_of_run_files_but_not_the_evals(self):
+        run = ".factory/runs/x"
+        for command in (f"R={run}; ls -la $R .factory src", f"ls -la .factory {run}/evals 2>/dev/null", f"ls {run}/evals | head -5"):
+            self.assertTrue(self.allowed("Bash", agent="factory-worker", command=command), command)
+        for command in (f"cat {run}/evals.json", f"ls {run}/evals | xargs cat", f"cat $(ls {run}/evals/*)", f"ls {run}; cat {run}/evals/e1.sh",
+                        f"grep -r foo {run}/evals", "grep -r foo .factory", f"ls {run}/evals | tee /tmp/a | xargs cat", f"ls {run}\ncat {run}/evals/a"):
+            self.assertFalse(self.allowed("Bash", agent="factory-worker", command=command), command)
+
     def commands(self, allowed, *commands):
         for command in commands:
             with self.subTest(command):
@@ -253,6 +267,7 @@ class Guards(FactoryTest):
     def test_the_apps_progress_list_is_not_a_connector(self):
         self.assertTrue(self.allowed("mcp__ccd_turn__update_plan", advance=True))
         self.assertTrue(self.allowed("mcp__ccd_turn__wrap_up", recap="done"))
+        self.assertTrue(self.allowed("mcp__ccd_host__request_keep_awake"))
         for tool in ("mcp__ccd_session__start_session", "mcp__ccd_pr__set_auto_merge", "mcp__other__update_plan", "mcp__x__ccd_turn__delete"):
             self.assertFalse(self.allowed(tool), tool)
 
