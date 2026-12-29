@@ -2,6 +2,27 @@
 
 Changes that users will notice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.2] - 2026-12-29
+
+Finish or abort an active run before you update.
+
+### Added
+
+- What an AI model decides in your product is tried with a real model. A run could pass although the AI check it built raised a false alarm in 9 of 10 ordinary cases, because its tests used a scripted model that always gives the right answer. The design now lists every such decision with how it is tested, and the plan is refused without an eval that asks the real model about at least 10 cases it must catch and 10 ordinary ones. A free model on your machine comes first, and a paid one is used only if you allow it. If no real model was tried, the page you approve and the first lines of the report say so.
+- If that model doesn't answer, the run asks you to start it. You can also go on without it; the report then says that the decision is untested.
+
+### Changed
+
+- A wrong sentence in a document no longer costs a repair round. The verifier or the judge writes the right one, the engine puts it in, and the checks and evals run once more. The report lists every sentence changed this way. In one run, three repair rounds failed only on such sentences.
+- The page you approve shows a change that was made in another way than the principal engineer asked in one line of at most 25 words. The full text is in the details file. Before, two such changes made a page of 500 words three times as long.
+- Scheduling the hourly restart job is part of the first step after you approve, and again when a run moves to another session. Before, a session could forget it until a usage limit had already stopped the run.
+- A corrected eval runs three times, also one from an earlier slice. The others run once.
+
+### Fixed
+
+- Workers may copy or search the repo with `.factory` left out, for example with `rsync --exclude .factory`. This was refused.
+- `start` works when the command holds the engine's path in a variable. It was refused with the advice to trust the folder. The rule that each step belongs to one agent now covers such commands too.
+
 ## [1.3.1] - 2026-12-29
 
 Finish or abort an active run before you update.

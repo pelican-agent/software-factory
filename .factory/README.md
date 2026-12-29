@@ -30,7 +30,9 @@ Use `--flows create-order,refund` or `--flows=create-order,refund` to select mul
 
 Before `plan-ok` runs the first eval, it checks every entry in `evals.json`. A command needs a nonblank `run` string. If you set `timeout`, use a positive, finite number of seconds. Use an integer for `expect_exit` (default `0`). A rubric needs a nonblank `question` string.
 
-A failed verdict opens a repair round, three at most. After that the run stops and reports what still fails.
+If the design lists `ai_decisions`, each one with a real model needs a command eval with `"real_model": true` and `"cases": {"catch": 10, "ordinary": 10}` or more. It exits with `3` when the model doesn't answer; the run then waits for you. `run-evals --without-model` goes on without it, and the report says that the decision is untested.
+
+A failed verdict opens a repair round, three at most. After that the run stops and reports what still fails. Wrong sentences in Markdown, reStructuredText or AsciiDoc files need none: the verifier or the judge puts the right ones in `text-fixes.json`, and the engine corrects them and runs the checks and evals again.
 
 `factory.py` and the hooks in `.claude/settings.json` enforce the rest: agents can't commit, push, publish or write through connectors (the main session may post to a progress channel you named); workers edit only their task's files and can't read the evals; nothing is planned or built before you approve the design; evals, criteria and checks are frozen before coding, and evals must fail first; a PASS counts only for the exact code it was given on. Shell commands are matched by pattern, so treat this as a guardrail, not a sandbox. The engine also stops if HEAD or any branch or tag moved.
 
@@ -43,7 +45,7 @@ A failed verdict opens a repair round, three at most. After that the run stops a
 - **Another repo:** `.factory/attach.sh "/path/to/repo"`, then `/factory setup` there. Several paths work; so does running it again to update.
 - **No git:** the factory keeps a private baseline in `.factory/snapshot.git`. `python3 .factory/factory.py diff` shows the change either way.
 - **Worktrees:** a run belongs to the worktree it was started in, and its result stays there. A new worktree has these files only if you commit them.
-- **"The hooks did not see this command":** the guards aren't active, so nothing may start. Trust the folder, then open a new session in it.
+- **"The hooks did not see this command":** the guards aren't active, so nothing may start. If a plain `start` command is refused too, trust the folder, then open a new session in it.
 - **Damaged run:** `python3 .factory/factory.py abort --force --reason "..."` closes it and leaves the code alone.
 - **Remove it:** delete `.factory`, `.claude/agents/factory-*`, `.claude/skills/factory`, and the hook entries that call `.factory/factory.py` in `.claude/settings.json`.
 

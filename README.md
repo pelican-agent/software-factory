@@ -143,11 +143,13 @@ flowchart LR
 | Plan and evals | orchestrator | Splits the work and writes the evals |
 | Code | up to 3 workers at once | Each edits only its own task's files |
 | Checks and evals | your session | Runs them as soon as the code is built, so no agent waits for them |
-| Verify | verifier | Drives the program end to end and explains every eval that fails; never edits code |
+| Verify | verifier | Drives the program end to end and explains every eval that fails; never edits code, but corrects wrong sentences in documents |
 | Grade | judge | Checks every eval and criterion against your original words |
 | Learn | memory | Turns mistakes into rules. Skipped when nothing went wrong. |
 
 A failed verdict opens a repair round, three at most. Then it stops and tells you what still fails.
+
+If your product relies on what an AI model decides, a scripted model in the tests proves little. The design names each such decision, and an eval asks a real model about cases it must catch and ordinary ones: a free model on your machine if there is one, a paid one only if you allow it. If none was tried, the report says so first.
 
 A request with more than 30 acceptance criteria is built in slices. You approve the design once; then each slice is planned, built, verified and graded before the next one starts, with up to three repair rounds of its own. You can stop after any slice and keep what works.
 

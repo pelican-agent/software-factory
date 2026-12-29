@@ -33,7 +33,7 @@ import guard
 from adapters import tool
 from adapters.event import KINDS
 from flows import FlowProblem, stop_group
-from paths import KIT, ROOT, checkouts, is_guest, main_checkout, overlap, owns
+from paths import KIT, ROOT, checkouts, is_guest, main_checkout, overlap, owns, relative_to_root
 from rules import (FLOWS_END, FLOWS_START, RULES_END, RULES_START, add_rules, learned_lines, remove_factory_parts, rule_lines,
                    split_at, split_rules)
 from sources import TIERS, SourceProblem, read_roles, read_skill
@@ -78,10 +78,16 @@ PAGE_WORDS = 500
 FULL_SESSION = 150_000
 # An eval that never ran on finished code can pass by chance. The first time, each one runs this often unless it is slow.
 EVAL_RUNS, SLOW_EVAL_S = 3, 60
+# An eval that asks a real AI model proves little with fewer cases of each kind. It exits with this code when the model doesn't answer.
+MIN_AI_CASES, NO_MODEL = 10, 3
 # After this many corrections of faulty evals the user is asked how to go on.
 MAX_EVAL_CORRECTIONS = 3
 # A task that covers more criteria than this has to say why it isn't split.
 MAX_TASK_CRITERIA = 10
+# One line on the page for each change that was not made as the principal engineer asked. The rest is in the details file.
+SHORT_WORDS = 25
+# Files that people read and no program does. A wrong sentence in one is corrected without a repair round.
+DOCUMENT = re.compile(r"\.(?:md|markdown|rst|adoc)$|(?:^|/)(?:README|CHANGELOG)$", re.I)
 # What a principal engineer may fail a design for. Every other fault has a fix they can write down, and that is `CHANGES`.
 FAIL_REASONS = {"wrong-option": "another option should be built", "unmet-criterion": "no change to this option meets a criterion"}
 SNAPSHOT = FDIR / "snapshot.git"
@@ -410,7 +416,7 @@ class Run:
 
     def unowned_changes(self):
         """Files changed in this run that no task owns, however the change was made."""
-        allowed = [g for t in self.tasks() for g in t.get("files", [])]
+        allowed = [g for t in self.tasks() for g in t.get("files", [])] + [fix["file"] for fix in self.s.get("text_fixes", [])]
         before = self.s.get("dirty_state", {})
         return [f for f in changed_files() if not owns(allowed, f) and before.get(f) != file_state(f)]
 
@@ -982,9 +988,9 @@ def check_guarded(session):
     """Refuse to run where no hook is watching: every rule about who may do what would silently be off."""
     seen = GUARDED / request_file(session).name
     if not session or not seen.exists():
-        raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Usually the folder is "
-                      "not trusted, the factory was attached or installed after this session began, or `--session` is missing or wrong. "
-                      "Tell the user to trust the folder and open a new session in it.")
+        raise Refused("the factory's hooks did not see this command, so nothing would guard the run. Run it once more as one plain command, "
+                      "exactly as your instructions write it, with `--session`. If that is refused too, the folder is not trusted, or the "
+                      "factory was attached or installed after this session began: tell the user to trust the folder and open a new session in it.")
     proof = load(seen, {})
     seen.unlink()
     return proof
@@ -1330,14 +1336,21 @@ def finished_tasks(r):
     return bool(r.s["plan_ok"] and r.tasks()) and all(r.status(t["id"]) == "done" for t in r.tasks())
 
 
-def execute_evals(r, tag, evals=None, often=()):
-    """Run the command evals. Those named in `often` run several times, and one that then differs counts as failed."""
+def execute_evals(r, tag, evals=None, often=(), without_model=False):
+    """Run the command evals. Those named in `often` run several times, and one that then differs counts as failed.
+
+    One that asks a real AI model counts its own cases, so it runs once. Without the model it is skipped, and the report says so.
+    """
     before, results = fingerprint(), []
     for e in r.evals() if evals is None else evals:
         if e.get("type", "command") != "command":
             continue
+        asks_model = bool(e.get("real_model"))
+        if asks_model and without_model:
+            results.append({"id": e["id"], "category": e["category"], "pass": True, "skipped": True, "exit": "-", "seconds": 0})
+            continue
         log, passes, runs, longest, shown = r.dir / "logs" / f"eval-{tag}-{e['id']}.log", 0, 0, 0, 0
-        while runs < (EVAL_RUNS if e["id"] in often and longest <= SLOW_EVAL_S else 1):
+        while runs < (EVAL_RUNS if e["id"] in often and not asks_model and longest <= SLOW_EVAL_S else 1):
             trial = log if not runs else log.with_suffix(f".{runs + 1}.log")
             code, secs = run_cmd(e["run"].replace("{RUN}", r.rel), e.get("timeout", 300), trial)
             ok, runs, longest = code == e.get("expect_exit", 0), runs + 1, max(longest, secs)
@@ -1347,8 +1360,26 @@ def execute_evals(r, tag, evals=None, often=()):
             if not ok and trial != log:  # the output of a failure goes where everybody looks for it
                 trial.replace(log)
         results.append({"id": e["id"], "category": e["category"], "pass": passes == runs, "runs": runs, "passes": passes,
-                        "exit": shown, "seconds": longest})
+                        "exit": shown, "seconds": longest,
+                        **({"no_model": shown == NO_MODEL, "said": tail(log, 1).strip()[:300]} if asks_model else {})})
     return {"fingerprint": fingerprint(), "at": now(), "results": results, "tree_changed": fingerprint() != before}
+
+
+def eval_versions(r):
+    """Each eval with the files it depends on, as they are now: those its command names, and helpers that no command names."""
+    files = eval_digests(r, ())["files"]
+    commands = {e["id"]: str(e.get("run", "")) for e in r.evals()}
+    named = {name: [eid for eid, command in commands.items() if Path(name).name in command] for name in files}
+    return {e["id"]: {"entry": entry_digest(e), "files": {name: value for name, value in files.items() if not named[name] or e["id"] in named[name]}}
+            for e in r.evals()}
+
+
+def not_tried(r, versions):
+    """Evals that never ran on finished code in the form they have now: new ones, and corrected ones of any slice."""
+    tried = r.s.get("evals_tried")
+    tried = tried if isinstance(tried, dict) else {}  # an older engine kept one hash for all
+    return [eid for eid, version in versions.items() if eid not in tried or tried[eid]["entry"] != version["entry"]
+            or any(version["files"].get(name) != value for name, value in tried[eid]["files"].items())]
 
 
 def cmd_run_evals(a):
@@ -1357,12 +1388,18 @@ def cmd_run_evals(a):
         raise Refused("the plan and evals are not accepted yet")
     r.check_frozen()
     stay_awake()
-    tried = r.s.get("evals_tried") == r.evals_hash()
-    res = execute_evals(r, f"r{r.s['round']}", often=() if tried else [e["id"] for e in new_evals(r)])
-    r.s["evals"], r.s["evals_tried"] = res, r.evals_hash()
+    versions = eval_versions(r)
+    if a.without_model:
+        r.s["without_model"] = True
+    res = execute_evals(r, f"r{r.s['round']}", often=not_tried(r, versions), without_model=r.s.get("without_model", False))
+    r.s["evals"], r.s["evals_tried"] = res, versions
+    failed = [e["id"] for e in res["results"] if not e["pass"]]
+    if failed and res["fingerprint"] == r.s.get("text_fixed"):  # the verdicts were about the text before the correction
+        for who in ("verifier", "judge"):
+            r.s["records"].pop(who, None)
     r.save()
     print_evals(r)
-    r.log("evals", failed=[e["id"] for e in res["results"] if not e["pass"]])
+    r.log("evals", failed=failed)
     if finished_tasks(r):
         print(next_step(r))
 
@@ -1371,7 +1408,8 @@ def print_evals(r):
     res = r.s["evals"]
     for e in res["results"]:
         chance = f"  passes {e['passes']} of {e['runs']} runs on the same code, so it depends on chance or time" if 0 < e.get("passes", 0) < e.get("runs", 1) else ""
-        print(f"{'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}{chance}")
+        said = f"  real AI model: {e['said']}" if e.get("said") and e["pass"] else "  not run: no real AI model" if e.get("skipped") else ""
+        print(f"{'SKIP' if e.get('skipped') else 'PASS' if e['pass'] else 'FAIL'}  {e['id']}  [{e['category']}]  exit {e['exit']}{chance}{said}")
         if not e["pass"]:
             print("      " + tail(r.dir / "logs" / f"eval-r{r.s['round']}-{e['id']}.log").replace("\n", "\n      "))
     if res["tree_changed"]:
@@ -1380,6 +1418,8 @@ def print_evals(r):
     print_slice(r)
     if rub:
         print("Rubric evals to grade by reading and running the code: " + ", ".join(rub))
+    if r.s.get("text_fixes"):
+        print("Sentences corrected without a repair round:\n" + "\n".join(text_fix_lines(r)))
     print(f"Code: {res['fingerprint']}")
 
 
@@ -1452,10 +1492,11 @@ def page_problems(design):
     options = [option for option in design.get("options") or [] if isinstance(option, dict)] if isinstance(design.get("options"), list) else []
     texts = [page["builds"], page["why"], *accepts, *(each[key] for each in failures for key in ("how", "sign")),
              *(str(option.get("better_if", "")) for option in options if option.get("name") != design.get("recommended")), *(each[key] for each in decisions for key in ("question", "recommended", "otherwise")),
-             *(str(part.get(key, "")) for part in parts if isinstance(part, dict) for key in ("title", "goal"))]
+             *(str(part.get(key, "")) for part in parts if isinstance(part, dict) for key in ("title", "goal")),
+             *(str(each.get(key, "")) for each in design.get("ai_decisions") or [] if isinstance(each, dict) for key in ("decides", "how", "good_enough"))]
     words = sum(len(text.split()) for text in texts)
     if words > PAGE_WORDS:
-        return [f"`page` and `slices` have {words} words together; the limit is {PAGE_WORDS}, because the user reads all of it. Keep what they "
+        return [f"`page`, `slices` and `ai_decisions` have {words} words together; the limit is {PAGE_WORDS}, because the user reads all of it. Keep what they "
                 "have to know or decide, and move the rest to `reason`, `risks` or `contracts`"]
     return []
 
@@ -1463,16 +1504,84 @@ def page_problems(design):
 def fix_answer_problems(r, design):
     """Check what the design says about the changes in fixes.json that it doesn't make as they were written."""
     known, answered, problems = [fix["id"] for fix in r.s["design"].get("fixes", [])], [], []
-    for key, needed, example in (("dropped_fixes", ("id", "why"), '{"id": "F1", "why": "..."}'),
-                                 ("corrected_fixes", ("id", "change", "why"), '{"id": "F1", "change": "the corrected text", "why": "..."}')):
+    for key, needed, example in (("dropped_fixes", ("id", "why", "short"), '{"id": "F1", "why": "...", "short": "one line for the user"}'),
+                                 ("corrected_fixes", ("id", "change", "why", "short"), '{"id": "F1", "change": "the corrected text", "why": "...", "short": "one line for the user"}')):
         answers = design.get(key) or []
         if not isinstance(answers, list) or not all(isinstance(answer, dict) and filled(answer, *needed)
                                                     and ("check" not in answer or filled(answer, "check")) for answer in answers):
             problems.append(f"`{key}` must look like [{example}]")
             continue
         problems += [f"`{key}` names {answer['id']}, which is not in fixes.json" for answer in answers if answer["id"] not in known]
+        problems += [f"`short` of {answer['id']} has more than {SHORT_WORDS} words. Say only what changes for the user; `why` holds the rest"
+                     for answer in answers if len(answer["short"].split()) > SHORT_WORDS]
         answered += [answer["id"] for answer in answers]
     return problems + [f"name {fix} only once in `dropped_fixes` and `corrected_fixes`" for fix in known if answered.count(fix) > 1]
+
+
+AI_KEYS = {"local": "Tested with a real model on this machine", "paid": "**Tested with a paid model**", "none": "**Not tested with a real model**"}
+
+
+def ai_problems(design):
+    """A scripted model always gives the right answer, so a design says where the judgement of a real one matters and how that is tested."""
+    decisions = design.get("ai_decisions")
+    if not isinstance(decisions, list):
+        return ['design.json needs `ai_decisions`: everything in this change that depends on the judgement of an AI model, such as {"id": "A1", '
+                '"decides": "...", "real_model": "local|paid|none", "how": "...", "good_enough": "..."}, or [] if nothing does']
+    problems, ids = [], [each.get("id") for each in decisions if isinstance(each, dict)]
+    for each in decisions:
+        if not isinstance(each, dict) or not filled(each, "id", "decides", "how") or not re.fullmatch(r"A\d+", each["id"]) \
+                or each.get("real_model") not in AI_KEYS or (each["real_model"] != "none" and not filled(each, "good_enough")):
+            problems.append("each entry of `ai_decisions` needs `id` (A1, A2, ...), `decides`, `real_model` (local, paid or none), `how`, and "
+                            "`good_enough` unless it is none")
+    return problems[:1] + (["the ids in `ai_decisions` must be unique"] if len(set(map(str, ids))) != len(ids) else [])
+
+
+def ai_decisions(r):
+    return load_design(r).get("ai_decisions") or []
+
+
+def ai_eval_problems(r, evals):
+    """Check that a real model is asked where the approved design says so, about ordinary cases too."""
+    problems, tested = [], {each["id"] for each in ai_decisions(r) if each["real_model"] != "none"}
+    for e in evals:
+        if not e.get("real_model"):
+            if tested.intersection(e.get("covers", [])):
+                problems.append(f"eval {e.get('id')} covers an AI decision, so it must ask a real model: set `real_model` to true")
+            continue
+        cases = e.get("cases") if isinstance(e.get("cases"), dict) else {}
+        if e.get("type", "command") != "command" or not tested.intersection(e.get("covers", [])):
+            problems.append(f"eval {e.get('id')} asks a real model. It must be a command, and cover an entry of `ai_decisions` that is tested")
+        if any(type(cases.get(kind)) is not int or cases[kind] < MIN_AI_CASES for kind in ("catch", "ordinary")):
+            problems.append(f"eval {e.get('id')} needs `cases` with at least {MIN_AI_CASES} each: {{\"catch\": cases where the model must act, "
+                            "\"ordinary\": cases where it must not}")
+    return problems
+
+
+def ai_untested_plan(r):
+    """AI decisions that the design wants tested with a real model and no eval covers yet."""
+    covered = {name for e in r.evals() for name in e.get("covers", [])}
+    return [each for each in ai_decisions(r) if each["real_model"] != "none" and each["id"] not in covered]
+
+
+def ai_results(r):
+    """Each AI decision with what a real model did in the last run of the evals, or None if none was asked."""
+    results = {e["id"]: e for e in r.s.get("past_results", []) + (r.s["evals"] or {}).get("results", [])}
+    for each in ai_decisions(r):
+        ran = [results[e["id"]] for e in r.evals() if each["id"] in e.get("covers", []) and e["id"] in results]
+        asked = [result for result in ran if not result.get("skipped")]
+        yield each, asked or None
+
+
+def ai_untested(r):
+    return [each for each, results in ai_results(r) if not results]
+
+
+def ai_report(r):
+    lines = []
+    for each, results in ai_results(r):
+        found = "; ".join(f"{result['id']} {'pass' if result['pass'] else 'FAIL'}: {result.get('said', '')}" for result in results or [])
+        lines.append(f"- {each['decides'].rstrip('.')}: " + (f"{each['how']} {found}" if results else f"**not tested with a real model.** {each['how']}"))
+    return ["", "## Decided by an AI model", ""] + lines if lines else []
 
 
 def filled(record, *keys):
@@ -1553,6 +1662,10 @@ def page_text(design):
     lines += ["", "## How this could fail", ""] + [f"- {each['how']} First sign: {each['sign']}" for each in page["could_fail"]]
     lines += ["", "## When another option would be better", ""] + [f"- **{option['name']}:** {option['better_if']}" for option in others] if others else []
     lines += ["", "## What you accept", ""] + ([f"- {item}" for item in page["accepts"]] or ["The design names nothing."])
+    if design.get("ai_decisions"):
+        lines += ["", "## What an AI model decides", ""]
+        lines += [f"- **{each['decides']}** {AI_KEYS[each['real_model']]}: {each['how']}"
+                  + (f" Good enough: {each['good_enough']}" if each.get("good_enough") else "") for each in design["ai_decisions"]]
     lines += ["", "## For you to decide", ""]
     lines += [f"- **{each['question']}** Recommended: {each['recommended']} Otherwise: {each['otherwise']}" for each in page["decisions"]] \
         or ["The design names nothing."]
@@ -1588,15 +1701,19 @@ def review_text(r, design):
     if fixes:
         lines += ["", f"Changes they asked for: {len(fixes)}. Each gets its own test."]
     if any("asked" in fix for fix in fixes):
-        lines += ["", "**Made in another way than they asked:**", ""] + [fix_text(fix) for fix in fixes if "asked" in fix]
+        lines += ["", "**Made in another way than they asked:**", ""] + [f"- **{fix['id']}:** {short(fix)}" for fix in fixes if "asked" in fix]
     if dropped:
-        lines += ["", "**Asked for, but not done:**", ""]
-        lines += [f"- **{fix['id']}:** {fix['problem']} Not done, because: {drop['why']}" for drop in dropped
-                  for fix in state["fixes"] if fix["id"] == drop["id"]]
+        lines += ["", "**Asked for, but not done:**", ""] + [f"- **{drop['id']}:** {short(drop)}" for drop in dropped]
     question = state["review"] and state["review"].get("for_user")
     if question and state["review"]["requirements"] == digest(r.dir / "requirements.md"):
         lines += ["", "**The principal engineer leaves this to you:**", "", question]
     return lines
+
+
+def short(answer):
+    """The orchestrator's line for the page. A design from an older engine has only the full reason."""
+    words = (answer.get("short") or answer["why"]).split()
+    return " ".join(words[:SHORT_WORDS]) + ("" if len(words) <= SHORT_WORDS else " ...")
 
 
 def fix_text(fix):
@@ -1623,6 +1740,10 @@ def design_details(r):
         lines += ["", "## Why it was reviewed", ""] + [f"- {REVIEW_TRIGGERS[trigger]}" for trigger in design["review_triggers"]]
     if r.fixes():
         lines += ["", "## Changes the principal engineer asked for", ""] + [fix_text(fix) for fix in r.fixes()]
+    if design.get("dropped_fixes"):
+        lines += ["", "## Asked for, but not done", ""]
+        lines += [f"- **{fix['id']}:** {fix['problem']} Not done, because: {drop['why']}" for drop in design["dropped_fixes"]
+                  for fix in r.s["design"]["fixes"] if fix["id"] == drop["id"]]
     return "\n".join(lines) + "\n"
 
 
@@ -1643,7 +1764,7 @@ def cmd_design_ok(a):
     r = Run()
     r.check_builds()
     problems = design_problems(load_design(r))
-    problems += page_problems(load_design(r)) + fix_answer_problems(r, load_design(r)) + slice_problems(r, load_design(r))
+    problems += ai_problems(load_design(r)) + page_problems(load_design(r)) + fix_answer_problems(r, load_design(r)) + slice_problems(r, load_design(r))
     if not criteria(r):
         problems.append("requirements.md has no acceptance criteria yet")
     review = r.design_review()
@@ -1891,7 +2012,7 @@ def cmd_plan_ok(a):
             errs.append(f"{ac} is not covered by any eval")
         if not any(ac in t.get("covers", []) for t in tasks):
             errs.append(f"{ac} is not covered by any task")
-    errs += size_problems(r, acs, tasks, fresh)
+    errs += size_problems(r, acs, tasks, fresh) + ai_eval_problems(r, fresh)
     if r.slice():
         errs += slice_plan_problems(r, tasks, evals)
     untested = untested_fixes(r)
@@ -1899,6 +2020,7 @@ def cmd_plan_ok(a):
         for fix in untested:
             errs.append(f"{fix['id']} in fixes.json is not covered by any eval. Add one that shows: {fix['check']}"
                         + (" The evals are frozen, so put it on record with `amend-evals`." if r.s["evals_hash"] else ""))
+        errs += [f"{each['id']} in `ai_decisions` is not covered by any eval with `real_model`: {each['decides']}" for each in ai_untested_plan(r)]
     if errs:
         raise Refused("plan rejected:\n  - " + "\n  - ".join(errs))
     if r.s["evals_hash"]:
@@ -1908,6 +2030,10 @@ def cmd_plan_ok(a):
     else:
         res = execute_evals(r, "before", fresh)
         passing = [e["id"] for e in res["results"] if e["pass"]]
+        silent = [e["id"] for e in res["results"] if e.get("no_model")]
+        if silent:
+            raise Refused(f"the real AI model doesn't answer ({', '.join(silent)}, output in {r.rel}/logs/). Start it if it is on this machine and "
+                          "try again. If you can't, stop and report that; the user has to start it or approve a design without it")
         if res["tree_changed"]:
             raise Refused("an eval changed source files; evals must leave the repo as they found it")
         if len(passing) == len(res["results"]) and not r.plan().get("behavior_preserving"):
@@ -1928,6 +2054,8 @@ def cmd_plan_ok(a):
         print(f"Tasks at the same time, wave by wave: {', '.join(map(str, sizes))}")
     if untested and r.slices_left():
         print("Changes from fixes.json that a later slice must still test: " + ", ".join(fix["id"] for fix in untested))
+    if ai_untested_plan(r):
+        print("AI decisions that a later slice must still test with a real model: " + ", ".join(each["id"] for each in ai_untested_plan(r)))
     claim_wave(r)
 
 
@@ -2112,8 +2240,14 @@ def cmd_record(a):
             check_failing_evals(r, fp, a.faulty_evals)
         else:
             judge_gate(r, fp)
+    fixes = read_text_fixes(r, a.who) if a.verdict == "PASS" or a.faulty_evals else []
     if a.faulty_evals:
         name_faulty_evals(r, a, fp)
+    if fixes:
+        fp = correct_text(r, a.who, fixes)
+    written = rep / "text-fixes.json"
+    if written.exists():  # kept, but out of the way of the next agent
+        written.replace(rep / f"text-fixes-round{r.s['round']}.json")
     text = (rep / "report.md").read_text()
     (rep / f"report-round{r.s['round']}.md").write_text(text)
     r.s["records"][a.who] = {"verdict": a.verdict, "fingerprint": fp, "round": r.s["round"], "at": now()}
@@ -2122,6 +2256,54 @@ def cmd_record(a):
         r.log("lesson", who=a.who, text=a.lesson)
     r.log("verdict", who=a.who, verdict=a.verdict, round=r.s["round"])
     print(f"{a.who}: {a.verdict} recorded for code {fp}")
+    if fixes:
+        print(f"Corrected {len(fixes)} sentences in documents. The checks and evals run once more; no repair round is used.")
+
+
+def read_text_fixes(r, who):
+    """The wrong sentences in documents that this agent found, each with the right one, checked against the files as they are."""
+    path = r.dir / who / "text-fixes.json"
+    if not path.exists():
+        return []
+    fixes, where, texts = load_records(path, "fixes"), path.relative_to(ROOT).as_posix(), {}
+    if not fixes or not all(filled(fix, "file", "problem", "old", "new") for fix in fixes):
+        raise Refused(f'{where} must look like {{"fixes": [{{"file": "docs/a.md", "problem": "what is wrong, with the evidence", '
+                      '"old": "the exact text now", "new": "the corrected text"}]}. Without a wrong sentence, remove the file')
+    for fix in fixes:
+        name = fix["file"]
+        inside = relative_to_root(name, ROOT)
+        if inside != name or not DOCUMENT.search(name) or tool.OWN_FILES.search(name) or excluded(name, bookkeeping()) \
+                or name == r.rules_file or not (ROOT / name).is_file():
+            raise Refused(f"{where}: {name} is not a document of this repo that can be corrected this way. Record FAIL, so that a worker changes it")
+        text = texts.setdefault(name, (ROOT / name).read_bytes().decode("utf-8"))
+        if fix["old"] == fix["new"] or text.count(fix["old"]) != 1:
+            raise Refused(f"{where}: the `old` text for {name} must be in the file exactly once, and `new` must differ: {fix['old'][:80]!r}")
+        texts[name] = text.replace(fix["old"], fix["new"])
+    return [{**{key: fix[key] for key in ("file", "problem", "old", "new")}, "by": who, "round": r.s["round"]} for fix in fixes]
+
+
+def correct_text(r, who, fixes):
+    """Put the corrected sentences in the documents and return the new state of the code.
+
+    No program reads these files, so what was found out about the code still holds. The checks and evals run again all the same.
+    """
+    for fix in fixes:
+        path = ROOT / fix["file"]
+        path.write_bytes(path.read_bytes().decode("utf-8").replace(fix["old"], fix["new"]).encode("utf-8"))
+    fp = fingerprint()
+    r.s["text_fixes"], r.s["text_fixed"] = r.s.get("text_fixes", []) + fixes, fp
+    if r.s["flows"]["done"]:
+        r.s["flows"]["done"]["fingerprint"] = fp
+    if who == "judge":
+        r.s["records"]["verifier"]["fingerprint"] = fp
+        grades = r.dir / "judge" / "grades.json"
+        save(grades, {**load(grades), "code": fp})
+    r.log("text_fixes", who=who, files=sorted({fix["file"] for fix in fixes}))
+    return fp
+
+
+def text_fix_lines(r):
+    return [f"- {fix['file']}: {fix['problem']}" for fix in r.s.get("text_fixes", [])]
 
 
 def check_failing_evals(r, fp, faulty):
@@ -2295,6 +2477,8 @@ def cmd_resume(a):
         if before and before != a.session:
             r.s["moved_from"] = [*r.s.get("moved_from", []), before]
             print(f"The run moved here. Tell the user to {LEAVE_SESSION}")
+            if r.design_approved() and tool.WORDS["restart"]:
+                print(f"The hourly job of the earlier session doesn't work here, so {tool.WORDS['restart']}")
         r.s["moved_from"] = [session for session in r.s.get("moved_from", []) if session != a.session]
         r.s["session"] = a.session
         write_atomic(r.dir / "session", a.session)
@@ -2326,6 +2510,7 @@ def report(r, headline, passed=False):
         L += ["", "## Design", "", f"{load_design(r).get('recommended')}, approved by you; {review_summary(r)}. Details: {r.rel}/design.json"]
     if r.s.get("slices"):
         L += ["", "## Slices", ""] + slice_report(r, passed)
+    L += ai_report(r) if r.s["design"]["approved"] else []
     L += ["", "## Checks", ""] + [f"- {c['name']}: {mark(c['pass'])}" for c in (r.s["checks"] or {}).get("results", [])]
     was = [c["name"] for c in (r.s["baseline_checks"] or {}).get("results", []) if not c["pass"]]
     if was:
@@ -2337,11 +2522,14 @@ def report(r, headline, passed=False):
     L += ["", "## Evals", "", "| Eval | Category | Before | After |", "|---|---|---|---|"]
     for e in r.evals():
         if e.get("type", "command") == "command":
-            L.append(f"| {e['id']} | {e['category']} | {mark(before.get(e['id']))} | {mark(ev.get(e['id'], {}).get('pass'))} |")
+            L.append(f"| {e['id']} | {e['category']} | {mark(before.get(e['id']))} | {'not run' if ev.get(e['id'], {}).get('skipped') else mark(ev.get(e['id'], {}).get('pass'))} |")
         else:
             L.append(f"| {e['id']} (rubric) | {e['category']} | - | {mark(g.get(e['id'], {}).get('pass'))} |")
     if r.s["amendments"]:
         L += ["", "## Evals corrected during the run", ""] + [f"- Round {x['round']}: {x['reason']}" for x in r.s["amendments"]]
+    if r.s.get("text_fixes"):
+        L += ["", "## Sentences corrected in documents", "", "The agent named wrote the new text, and the engine put it in. Look at these yourself.", ""]
+        L += [f"- `{fix['file']}` ({fix['by']}): {fix['problem']} Now: {fix['new']}" for fix in r.s["text_fixes"]]
     before = rule_lines((r.dir / "rules-before.md").read_text(encoding="utf-8"))
     new = [rule for rule in rule_lines(read_rules()) if rule not in before]
     return L + ["", f"## Rules added to {r.rules_file}", ""] + (new or ["None. Nothing went wrong, so there was nothing to learn from." if passed and not memory_recorded(r) else "None"])
@@ -2542,10 +2730,13 @@ def cmd_finish(a):
                       "with what works now, run `finish --stop-here`")
     if left != r.slices_open() or not left:
         check_passed(r)
+    untested = "; ".join(each["decides"].rstrip(".") for each in ai_untested(r))
     headline = "**Verified and judged. Ready for your review.**"
     if left:
         built = [part["id"] for part in r.s["slices"] if part not in left]
         headline = f"**Verified and judged up to slice {built[-1]}. Not built, because you stopped here: {', '.join(part['id'] for part in left)}.**"
+    if untested:
+        headline += f"\n\n**No real AI model was tried for: {untested}. The tests only show what happens after each answer. Try it with a real model before you rely on it.**"
     lines = report(r, headline, passed=True)
     if r.mode in ("commit", "push"):
         lines += ["", "## Commit and push", ""] + ship(r, changed_files())
@@ -2561,6 +2752,8 @@ def check_passed(r):
     for who in ("verifier", "judge"):
         if (r.record(who) or {}).get("verdict") != "PASS":
             raise Refused(f"{who} has not passed the code as it is now")
+    if (r.s["checks"] or {}).get("fingerprint") != fingerprint():
+        raise Refused("run `factory.py checks` on the current code first")
     if broken_checks(r):
         raise Refused("checks fail: " + ", ".join(broken_checks(r)))
     judge_gate(r, fingerprint())
@@ -2650,7 +2843,8 @@ def next_step(r):
                            f"{s.get('last_failure')}. Findings: {d}/verifier/report.md, {d}/judge/report.md")
         if s.get("slices_done"):
             return head + f"launch {AGENT}orchestrator to add slice {part['id']} ({part['title']}) to {d}/plan.json and {d}/evals.json"
-        return head + (f"launch {AGENT}orchestrator to write {d}/plan.json and {d}/evals.json for "
+        restart = f"first, unless this session has done it already, {tool.WORDS['restart']} Then " if tool.WORDS["restart"] else ""
+        return head + restart + (f"launch {AGENT}orchestrator to write {d}/plan.json and {d}/evals.json for "
                        + (f"slice {part['id']} ({part['title']}) of " if part else "") + "the approved design")
     if r.in_progress():
         tasks = "\n".join(f"  {t['id']}: {t['title']}  (owns {', '.join(t['files'])})" for t in r.in_progress())
@@ -2667,14 +2861,22 @@ def next_step(r):
         return head + (f"launch {AGENT}orchestrator to correct only the faulty evals {', '.join(faulty['ids'])} and run `amend-evals`. The proof is "
                        f"in {d}/{faulty['by']}/report.md. This uses no repair round")
     fp = fingerprint()
-    if not r.record("verifier") and (s["checks"] or {}).get("fingerprint") != fp:
+    failed = "FAIL" in [(r.record(who) or {}).get("verdict") for who in ("verifier", "judge")]
+    if not failed and (s["checks"] or {}).get("fingerprint") != fp:
         return head + f"run `{ENGINE} checks`. {LONG_COMMAND}"
-    if not r.record("verifier") and broken_checks(r):
+    if not failed and broken_checks(r):
         failing = ", ".join(broken_checks(r))
         if not spent:
             return head + f"run `{ENGINE} rework --reason \"these checks fail: {failing}. Output in {d}/logs/\"`; no verifier is needed to see that"
-    if not (r.record("judge") or (r.record("verifier") or {}).get("verdict") == "FAIL") and (s["evals"] or {}).get("fingerprint") != fp:
+        if r.record("verifier"):  # it passed the code before sentences in documents were corrected
+            return head + f"run `{ENGINE} abort --reason \"these checks fail: {failing}\"` and tell the user"
+    if not failed and (s["evals"] or {}).get("fingerprint") != fp:
         return head + f"run `{ENGINE} run-evals`. {LONG_COMMAND}"
+    silent = [e["id"] for e in (s["evals"] or {}).get("results", []) if e.get("no_model")]
+    if not failed and silent:
+        return head + (f"the real AI model didn't answer ({', '.join(silent)}, output in {d}/logs/). Tell the user, and ask them to start it. Then run "
+                       f"`{ENGINE} run-evals` again. Only if they say to go on without it, run `{ENGINE} run-evals --without-model`; the report "
+                       "then says that the AI decision is untested")
     for who in ("verifier", "logs", "judge"):
         if who == "logs":
             if r.logs_due():
@@ -2931,7 +3133,8 @@ def main():
     add("amend-evals", cmd_amend, "correct a wrong eval, on the record", reason)
     add("wave", cmd_wave, "claim the next tasks that can run in parallel")
     add("task-done", cmd_task_done, "mark tasks finished", (["ids"], {"nargs": "+"}))
-    add("run-evals", cmd_run_evals, "run every command eval")
+    add("run-evals", cmd_run_evals, "run every command eval",
+        (["--without-model"], {"action": "store_true", "help": "the user wants to go on although the real AI model doesn't answer"}))
     add("results", cmd_results, "print what the checks and evals said about the current code, without running them again")
     add("eval-changes", cmd_eval_changes, "show what the last correction changed in the evals")
     add("record", cmd_record, "record a verdict", (["who"], {"choices": ["design-review", "verifier", "logs", "judge", "memory"]}),

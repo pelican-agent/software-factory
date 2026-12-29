@@ -19,9 +19,9 @@ WORDS = {"command": "/factory", "arguments": "$ARGUMENTS", "session": "${CLAUDE_
          "engine": "python3 .factory/factory.py", "reference": ".factory/README.md", "agent": "factory-",
          "approve_checks": "Run `.factory/attach.sh .` so the new checks are pre-approved.",
          "rules_file": f"`{RULES_FILES[0]}`", "load_connectors": ", loading them with ToolSearch if needed",
-         "restart": "If you have the `CronCreate` tool (load it with ToolSearch if needed), schedule one job in this session that recurs every hour at "
-                    "an odd minute, with the prompt `If the factory run stands still, go on with it: run the engine's next. If agents are working, "
-                    "reply with one word.` Delete it with `CronDelete` when the run ends, or while you wait for the user."}
+         "restart": "if you have the `CronCreate` tool (load it with ToolSearch if needed), schedule one job that recurs every hour at an odd "
+                    "minute, with the prompt `If the factory run stands still, go on with it: run the engine's next. If agents are working, reply "
+                    "with one word.` It restarts the run after a usage limit. Delete it with `CronDelete` when the run ends, or while you wait for the user."}
 
 PLUGIN = "factory"  # the plugin's name, which Claude Code puts before its agents and command
 PLUGIN_FOLDER = "${CLAUDE_PLUGIN_ROOT}"  # Claude Code fills this in when it loads the plugin

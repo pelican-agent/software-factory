@@ -65,6 +65,44 @@ class Early(EvalTest):
         self.factory("run-evals")
         self.assertEqual(before + 4, len((self.run_dir / "count").read_text().split()))
 
+    def counted(self):
+        """How often each eval ran since the last call, by the lines it wrote."""
+        counts = {path.name: len(path.read_text().split()) for path in self.run_dir.glob("count-*")}
+        for name in counts:
+            (self.run_dir / name).unlink()
+        return counts
+
+    def test_only_a_corrected_eval_runs_several_times_again(self):
+        self.built_with("true")
+        evals = json.loads((self.run_dir / "evals.json").read_text())
+        evals["evals"][1]["run"], evals["evals"][2]["run"] = "sh {RUN}/evals/a.sh", "sh {RUN}/evals/b.sh"
+        self.run_file("evals.json", evals)
+        for name in "ab":
+            self.run_file(f"evals/{name}.sh", f"echo x >> $(dirname $0)/../count-{name}\n")
+        self.run_file("evals/helper.sh", "one\n")
+        self.factory("amend-evals", "--reason", "x")
+        self.factory("run-evals")
+        self.assertEqual({"count-a": 3, "count-b": 3}, self.counted())
+        self.run_file("evals/a.sh", "echo x >> $(dirname $0)/../count-a # corrected\n")
+        self.factory("amend-evals", "--reason", "x")
+        self.factory("run-evals")
+        self.assertEqual({"count-a": 3, "count-b": 1}, self.counted())
+        self.run_file("evals/later.sh", "a new file that nobody used before\n")
+        self.factory("amend-evals", "--reason", "x")
+        self.factory("run-evals")
+        self.assertEqual({"count-a": 1, "count-b": 1}, self.counted())
+        self.run_file("evals/helper.sh", "two\n")
+        self.factory("amend-evals", "--reason", "x")
+        self.factory("run-evals")
+        self.assertEqual({"count-a": 3, "count-b": 3}, self.counted(), "no command names the helper, so it may matter to all")
+
+    def test_a_run_from_an_older_engine_goes_on(self):
+        self.built_with("true")
+        state = self.state()
+        state["evals_tried"] = "one hash for all"
+        self.run_file("state.json", state)
+        self.factory("run-evals")
+
     def test_an_eval_that_depends_on_chance_fails(self):
         self.built_with(CHANCE)
         out = self.factory("run-evals")
@@ -255,6 +293,20 @@ class PlanSize(FactoryTest):
 
 
 class Moving(FactoryTest):
+    def test_the_restart_job_is_part_of_the_first_step_after_approval(self):
+        self.start()
+        self.factory("checks", "--baseline")
+        self.assertNotIn("CronCreate", self.factory("next"))
+        self.assertNotIn("hourly job", self.factory("resume", "--session", "early"))
+        self.factory("resume", "--session", "session-under-test")
+        self.design()
+        note = self.answer_design().stdout
+        self.assertIn("NEXT: first, unless this session has done it already, if you have the `CronCreate` tool", note)
+        self.assertIn("Then launch factory-orchestrator to write", note)
+        self.assertIn("The hourly job of the earlier session doesn't work here", self.factory("resume", "--session", "new"))
+        self.plan()
+        self.assertNotIn("CronCreate", self.factory("plan-ok"))
+
     def test_the_earlier_session_is_told_to_stop(self):
         self.start()
         self.assertNotIn("moved", self.factory("resume", "--session", "session-under-test"))

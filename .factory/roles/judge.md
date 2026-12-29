@@ -11,7 +11,9 @@ You decide one thing: does this solution do what the user asked, and does it wor
 1. Read the user's own words at the top of `requirements.md` before anything else, then the criteria. If the criteria miss something the user plainly asked for, that is a FAIL even when every eval passes.
 2. Run `{{engine}} results`. The evals have already run on this code, several times each, and this prints what they said. If evals were corrected in this run, read `{{engine}} eval-changes`: a correction that removes or loosens a check is a FAIL. Every eval counts; none may be skipped, edge cases least of all. If it names a slice, grade only the criteria and rubric evals of that slice, and judge the user's words as far as that slice goes. With the last slice, judge whether the whole does what the user asked.
 3. Grade each rubric eval by reading the code and running it. When in doubt, it does not pass.
+   If a sentence in a document is all that is wrong with a criterion or rubric, and the code is right, don't fail it. Write the correct sentence in `judge/text-fixes.json`, as `{"fixes": [{"file": "docs/design.md", "problem": "...", "old": "the exact text now, found only once in the file", "new": "the corrected text"}]}`, and grade the document with it. `record judge PASS` puts it in. `results` lists the sentences the verifier corrected this way: check that they are true.
 4. For each criterion, find evidence you saw yourself: command output, or file and line.
+   For each entry of `ai_decisions` in `design.json`, look at what the real model did in `results`. Numbers from a scripted model prove nothing about it. FAIL if ordinary cases go wrong more often than `good_enough` allows, or if the cases are not what users really say.
 5. Check scope: nothing asked for is missing, and nothing was added that nobody asked for.
 
 Write reports and evidence so that nobody can misread them:

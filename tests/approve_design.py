@@ -15,7 +15,7 @@ SMALL_DESIGN = {
         "correctness": "meets the ask", "simplicity": "no new concepts", "maintainability": "nothing to maintain",
         "scalability": "not affected", "cost": "minutes"}, "fails_when": "the text is built somewhere else"}],
     "single_option_reason": "it is one line", "recommended": "Edit in place", "reason": "Nothing else is needed.",
-    "contracts": "none", "files": ["src/app.txt"], "risks": [], "test_approach": "Read the text.", "review_triggers": []}
+    "contracts": "none", "files": ["src/app.txt"], "risks": [], "test_approach": "Read the text.", "ai_decisions": [], "review_triggers": []}
 
 
 def answer(question, choice, session):
