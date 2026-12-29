@@ -140,6 +140,10 @@ def with_values(command):
     return command
 
 
+# What a command says to leave out, such as `rsync --exclude .factory` or `find . -not -path './.factory/*'`.
+LEFT_OUT = re.compile(r"(?:--exclude(?:-dir)?(?:=|\s+)|(?:-not|\\?!)\s+-(?:path|name)\s+)(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
+                      r"|-(?:path|name)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s+-prune\b")
+
 POSTGRES_CLIENT = re.compile(r"(?:psql|pg_dump|pg_restore|pg_dumpall|createdb|dropdb)$")
 # The value after -h, also behind other short options (-qh), after --host, or in a connection string.
 DATABASE_HOST = re.compile(r"(?:(?:^|\s)(?:-\w*h\s*|--host[=\s]\s*)|\bhost=)"
@@ -228,8 +232,10 @@ def connector_problem(event, run):
 
 def engine_command_problem(command, actor):
     """Each step of a run belongs to one agent, so that nobody records another's result."""
-    for match in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", command):
+    for match in re.finditer(r"factory\.py[\"']?\s+([\w-]+)(?:\s+([\w-]+))?", with_values(command)):
         step = match.group(1) if match.group(1) != "record" else f"record {match.group(2)}"
+        if match.group(2) in ("--help", "-h"):
+            continue
         if step in STAGES and actor != STAGES[step]:
             return f"only {STAGES[step].replace('factory-', tool.WORDS['agent'])} may run `factory.py {step}`. Launch that agent."
         if step in CONDUCTOR and actor:
@@ -257,7 +263,7 @@ def shell_problem(event):
     if problem:
         return problem
     # Names of files may be seen, their content not.
-    if event.actor == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", LISTING.sub(" ", command)):
+    if event.actor == "factory-worker" and re.search(r"\.factory/runs\S*(?:evals|judge|logs)|\.factory/?(?:\s|$|\*)", LEFT_OUT.sub(" ", LISTING.sub(" ", command))):
         return "workers don't see the evals; work from the task and the acceptance criteria."
     protected = [path for path in written_paths(command) if FACTORY_FILE.search(path) or tool.OWN_FILES.search(path) or in_kit(path)]
     if protected:
@@ -324,13 +330,13 @@ def problem_with(event, run):
 
 def forges_user_choice(event):
     """Whether a call would write what only a hook may record: the user's mode and approval."""
-    targets = [event.command] if event.action == "shell" else event.paths if event.action == "edit" else []
+    targets = [event.command, with_values(event.command)] if event.action == "shell" else event.paths if event.action == "edit" else []
     return any(re.search(r"factory\.py[\"']?\s+hook\b|\.factory/runs/(?:requests|guarded)\b", target) for target in targets)
 
 
 def starts_run(event):
     return event.action == "shell" and not event.from_agent and bool(
-        re.search(r"factory\.py[\"']?\s+(?:start|resume)\b", event.command))
+        re.search(r"factory\.py[\"']?\s+(?:start|resume)\b", with_values(event.command)))
 
 
 def engine_call(command):

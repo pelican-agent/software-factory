@@ -98,6 +98,14 @@ class HooksMustBeActive(FactoryTest):
             self.assertIn("hooks did not see this command", done.stderr)
         self.assertFalse((self.repo / ".factory/runs/ACTIVE").exists())
 
+    def test_a_start_through_a_variable_is_seen(self):
+        for command, seen in (('P=".factory/factory.py"; python3 "$P" start "x" --session s', True), ("P=.factory/factory.py\npython3 ${P} resume", True),
+                              ('P=".factory/factory.py"; python3 "$P" status', False)):
+            proof = self.repo / ".factory/runs/guarded" / f"{SESSION}.json"
+            proof.unlink(missing_ok=True)
+            self.hook("pre", tool_name="Bash", tool_input={"command": command})
+            self.assertEqual(seen, proof.exists(), command)
+
     def test_proof_is_for_one_session_and_one_start(self):
         self.announce(("start", "x", "--session", "another"))
         self.assertEqual(self.start_unseen("start", "x", "--session", SESSION).returncode, 1)

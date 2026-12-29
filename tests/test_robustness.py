@@ -223,6 +223,23 @@ class Guards(FactoryTest):
                         f"grep -r foo {run}/evals", "grep -r foo .factory", f"ls {run}/evals | tee /tmp/a | xargs cat", f"ls {run}\ncat {run}/evals/a"):
             self.assertFalse(self.allowed("Bash", agent="factory-worker", command=command), command)
 
+    def test_a_worker_may_copy_the_repo_without_the_factory(self):
+        run = ".factory/runs/x"
+        for command in ("rsync -a --exclude .git --exclude .factory ./ /tmp/copy/", "rsync -a --exclude='.factory/' ./ /tmp/copy/",
+                        "grep -rn foo --exclude-dir=.factory .", "find . -name '*.py' -not -path './.factory/*'", "find . ! -path './.factory/*' -type f",
+                        "find . -path ./.factory -prune -o -print"):
+            self.assertTrue(self.allowed("Bash", agent="factory-worker", command=command), command)
+        for command in ("rsync -a --exclude .git .factory /tmp/copy/", f"rsync -a --exclude .factory {run}/evals /tmp/copy/", "cp -r .factory /tmp/copy",
+                        f"grep -r foo --exclude-dir=.git {run}/evals", "find .factory -not -path './src/*' -exec cat {} +"):
+            self.assertFalse(self.allowed("Bash", agent="factory-worker", command=command), command)
+
+    def test_a_step_of_another_agent_is_seen_through_a_variable(self):
+        command = 'P=".factory/factory.py"; python3 "$P" record judge PASS'
+        self.assertFalse(self.allowed("Bash", agent="factory-worker", command=command))
+        self.assertTrue(self.allowed("Bash", agent="factory-judge", command=command))
+        self.assertTrue(self.allowed("Bash", agent="factory-judge", command='P=".factory/factory.py"; python3 "$P" amend-evals --help | head'))
+        self.assertFalse(self.allowed("Bash", agent="factory-judge", command="python3 .factory/factory.py amend-evals --reason --help"))
+
     def commands(self, allowed, *commands):
         for command in commands:
             with self.subTest(command):

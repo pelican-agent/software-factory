@@ -285,14 +285,17 @@ class Changes(DesignTest):
     def test_a_dropped_change_is_shown_and_needs_no_eval(self):
         self.review("CHANGES", "retry")
         design = json.loads((self.run_dir / "design.json").read_text())
-        for dropped in ([{"id": "F1"}], [{"id": "F1", "why": " "}], "F1", {"F1": "x"}, [{"id": 1, "why": "x"}]):
+        for dropped in ([{"id": "F1"}], [{"id": "F1", "why": " ", "short": "s"}], [{"id": "F1", "why": "x"}], "F1", {"F1": "x"},
+                        [{"id": 1, "why": "x", "short": "s"}]):
             self.run_file("design.json", {**design, "dropped_fixes": dropped})
             self.refused("design-ok", because="must look like")
-        self.run_file("design.json", {**design, "dropped_fixes": [{"id": "F9", "why": "x"}]})
+        self.run_file("design.json", {**design, "dropped_fixes": [{"id": "F9", "why": "x", "short": "s"}]})
         self.refused("design-ok", because="F9, which is not in fixes.json")
-        self.design(review_triggers=["security"], dropped_fixes=[{"id": "F1", "why": "The user forbids retries."}])
+        self.design(review_triggers=["security"], dropped_fixes=[{"id": "F1", "why": "The user forbids retries.", "short": "There is no second try."}])
         page = self.factory("design")
-        self.assertIn("**F1:** No retry. Not done, because: The user forbids retries.", page)
+        self.assertIn("**F1:** There is no second try.", page)
+        self.assertNotIn("forbids", page)
+        self.assertIn("**F1:** No retry. Not done, because: The user forbids retries.", (self.run_dir / "design-details.md").read_text())
         self.assertNotIn("Each gets its own test", page)
         self.answer_design()
         self.plan()
@@ -300,7 +303,8 @@ class Changes(DesignTest):
 
     def test_a_corrected_change_is_reviewed_and_shown_with_both_versions(self):
         self.review("CHANGES", "retry", "limit")
-        correction = {"id": "F1", "change": "Retry once.", "why": "Endless retries block the line.", "check": "A test sees 1 retry."}
+        correction = {"id": "F1", "change": "Retry once.", "why": "Endless retries block the line.", "check": "A test sees 1 retry.",
+                      "short": "It tries once more, not forever."}
         self.with_changes(corrected_fixes=[correction])
         self.assertIn("what changed in the design since its last review", self.factory("next"))
         changes = self.factory("design-changes")
@@ -312,7 +316,9 @@ class Changes(DesignTest):
         self.assertIn("Approve this design?", self.factory("next"))
         page = self.factory("design")
         self.assertIn("Passed with changes, which are in this version", page, "the review saw the correction")
-        self.assertIn("Change: Retry once. Test: A test sees 1 retry. **Corrected by the orchestrator**", page)
+        self.assertIn("- **F1:** It tries once more, not forever.\n", page)
+        self.assertNotIn("Corrected by the orchestrator", page)
+        self.assertIn("Change: Retry once. Test: A test sees 1 retry. **Corrected by the orchestrator**", (self.run_dir / "design-details.md").read_text())
         self.answer_design()
         self.plan()
         self.refused("plan-ok", because="F1 in fixes.json is not covered by any eval. Add one that shows: A test sees 1 retry.")
@@ -321,29 +327,37 @@ class Changes(DesignTest):
         self.review("FAIL")
         self.with_changes()
         self.review("CHANGES", "limit")
-        self.with_changes(corrected_fixes=[{"id": "F1", "change": "Limit of 3.", "why": "1 is too few."}])
+        self.with_changes(corrected_fixes=[{"id": "F1", "change": "Limit of 3.", "why": "1 is too few.", "short": "Three tries."}])
         self.assertIn("Approve this design?", self.factory("next"))
         page = self.factory("design")
         self.assertIn("This version has not been reviewed", page)
-        self.assertIn("Change: Limit of 3. Test: A test sees limit. **Corrected by the orchestrator**, because: 1 is too few.", page)
+        self.assertIn("- **F1:** Three tries.", page)
 
     def test_a_correction_added_later_is_reviewed_too(self):
         self.review("CHANGES", "retry")
         self.with_changes()
         self.assertIn("Approve this design?", self.factory("next"))
-        self.with_changes(corrected_fixes=[{"id": "F1", "change": "Retry once.", "why": "Enough."}])
+        self.with_changes(corrected_fixes=[{"id": "F1", "change": "Retry once.", "why": "Enough.", "short": "One retry."}])
         self.assertIn(PRINCIPAL, self.factory("next"))
 
     def test_malformed_corrections_are_refused(self):
         self.review("CHANGES", "retry")
-        good = {"id": "F1", "change": "x", "why": "y"}
-        for corrected, because in (([{"id": "F1", "why": "y"}], "must look like"), ([{**good, "check": ""}], "must look like"), ("F1", "must look like"),
+        good = {"id": "F1", "change": "x", "why": "y", "short": "s"}
+        for corrected, because in (([{"id": "F1", "why": "y"}], "must look like"), ([{**good, "check": ""}], "must look like"),
+                                   ([{**good, "short": "word " * 26}], "`short` of F1 has more than 25 words"), ("F1", "must look like"),
                                    ([{**good, "id": "F9"}], "F9, which is not in fixes.json"), ([good, good], "only once")):
             self.run_file("design.json", {**json.loads((self.run_dir / "design.json").read_text()), "corrected_fixes": corrected})
             self.refused("design-ok", because=because)
         self.run_file("design.json", {**json.loads((self.run_dir / "design.json").read_text()), "corrected_fixes": [good],
-                                      "dropped_fixes": [{"id": "F1", "why": "x"}]})
+                                      "dropped_fixes": [{"id": "F1", "why": "x", "short": "s"}]})
         self.refused("design-ok", because="only once")
+
+    def test_long_corrections_leave_the_page_short(self):
+        self.review("CHANGES", "retry", "limit")
+        long = {"change": "rule " * 200, "why": "reason " * 200, "short": "It tries once more."}
+        self.with_changes(corrected_fixes=[{"id": "F1", **long}, {"id": "F2", **long}])
+        page = self.factory("design")
+        self.assertLess(len(page.split()), 250)
 
     def test_changes_of_a_second_review_are_added(self):
         self.review("CHANGES", "retry")

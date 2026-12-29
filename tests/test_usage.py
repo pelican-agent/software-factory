@@ -187,7 +187,7 @@ class NextStepComesAlong(FactoryTest):
         self.start()
         self.assertIn("NEXT: launch factory-orchestrator", self.factory("checks", "--baseline"))
         self.design()
-        self.assertIn("NEXT: launch factory-orchestrator to write", self.answer_design().stdout)
+        self.assertIn("Then launch factory-orchestrator to write", self.answer_design().stdout)
         self.plan()
         self.factory("plan-ok")
         self.assertIn("NEXT: launch one factory-worker", self.turn())

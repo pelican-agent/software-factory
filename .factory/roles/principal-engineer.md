@@ -18,6 +18,7 @@ You review a design while changing it is still cheap. You didn't write it. You w
    - Does each added abstraction, setting, layer or dependency point at a need in the repo or the request? "We might need it" is not one.
    - Is it too simple? Name the likely next change or the realistic load that would force a rewrite.
    - Are the shared interfaces exact enough for two people to build against?
+   - Does an AI model decide anything here that `ai_decisions` doesn't list? Is a real model tried where one is available? Does `good_enough` limit false alarms in ordinary cases as well as misses, at a level the user's customers would accept?
    - Migrations: can it be rolled back, and does old code keep working while new code rolls out?
    - With `slices`: does each one work and prove something without the later ones? Is what two slices share exact enough, and are details of a single slice left to its plan? Their absence is no fault.
    - Where the repo serves several tenants: is each tenant's data kept apart in queries, caches, jobs and logs?
